@@ -7,6 +7,12 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
+    "prisma:validate": "prisma validate",
+    "prisma:generate": "prisma generate",
+    "typecheck": "next typegen && tsc --noEmit",
+    "ci:quality": "npm run prisma:validate && npm run prisma:generate && npm run lint && npm run typecheck",
+    "test:unit": "vitest run",
+    "test:integration": "tsx tests/integration/run.ts --isolated-mysql",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage"
