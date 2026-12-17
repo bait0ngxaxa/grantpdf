@@ -137,6 +137,12 @@ UI → Hooks → Services → Data Layer
   * Commands และ tests ที่รันพร้อมผลลัพธ์
   * ข้อจำกัด assumption หรือความเสี่ยงที่ยังเหลือ
 
+## 11. Pull request workflow
+
+Read [docs/ci.md](docs/ci.md) and inspect relevant code. Fetch main safely, preserve local changes and branch from current origin/main for new work. Implement the scoped change, add regression tests, run relevant checks and review the complete diff.
+
+When authorized to deliver a PR, commit conventionally, push only the dedicated branch and open against main. Monitor Actions, inspect failure logs, fix root causes in scope, retest and push to the same PR. Verify all four checks on the latest head before claiming success. Report results, blockers and risks, then wait for human review. Never push directly to main, ignore failed checks, merge or deploy without explicit authorization.
+
 <!-- BEGIN:nextjs-agent-rules -->
 
 # This is NOT the Next.js you know
