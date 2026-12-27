@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "diagnostics:integrity": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/diagnostics/data-integrity-check.mjs",
     "dev": "next dev",
     "build": "next build",
     "start": "next start",

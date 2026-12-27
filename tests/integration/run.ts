@@ -3,10 +3,11 @@ import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { testDatabase } from "./target";
 
-function docker(args: string[], env = process.env): string {
+function docker(args: string[], env = process.env, input?: string): string {
     const wsl = process.platform === "win32" && process.env.GRANTPDF_WSL === "1";
-    return execFileSync(wsl ? "wsl.exe" : "docker", wsl ? ["docker", ...args] : args, {
+    return execFileSync(wsl ? "wsl.exe" : "docker", wsl ? ["--exec", "docker", ...args] : args, {
         env,
+        input,
         encoding: "utf8",
     }).trim();
 }
@@ -56,12 +57,14 @@ async function main(): Promise<void> {
         const binding = docker(["port", id, "3306/tcp"]);
         const port = /^127\.0\.0\.1:(\d+)$/.exec(binding)?.[1];
         const url = `mysql://grant_test:${password}@127.0.0.1:${port}/grantpdf_ci`;
+        const readerPassword = randomBytes(32).toString("hex");
         const env = {
             ...process.env,
             NODE_ENV: "test",
             GRANTPDF_INTEGRATION: "1",
             REDIS_URL: "",
             TEST_MYSQL_PORT: port,
+            TEST_READER_PASSWORD: readerPassword,
             TEST_DATABASE_URL: url,
             DATABASE_URL: url,
         } as const;
@@ -71,6 +74,14 @@ async function main(): Promise<void> {
             if (Date.now() > deadline) throw new Error("MySQL readiness timed out");
             await delay(1500);
         }
+
+        // Only the freshly created, guarded test container receives this account.
+        docker(
+            ["exec", "-i", id, "sh", "-c", 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot'],
+            process.env,
+            `CREATE USER 'diagnostic_reader'@'%' IDENTIFIED BY '${readerPassword}';
+             GRANT SELECT ON grantpdf_ci.* TO 'diagnostic_reader'@'%';`,
+        );
 
         const run = (script: string, ...args: string[]): void => {
             execFileSync(process.execPath, [script, ...args], { env, stdio: "inherit" });
