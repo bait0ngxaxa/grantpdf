@@ -1,3 +1,4 @@
+import { DeletionBlocked } from "@/lib/services/fileService/deletionState";
 // User file deletion endpoint
 import { NextResponse } from "next/server";
 import { type NextRequest } from "next/server";
@@ -49,7 +50,7 @@ export async function DELETE(
         );
         if (ownerError) return ownerError;
 
-        const markedForDeletion = await markFileDeleting(docId);
+        const markedForDeletion = await markFileDeleting(docId, guard.userId);
         if (!markedForDeletion) {
             return NextResponse.json(
                 { error: "ไม่พบเอกสาร" },
@@ -58,14 +59,15 @@ export async function DELETE(
         }
 
         try {
-            await removeStoredFilePaths(document);
-            await markFileDeleted(docId, guard.userId);
+            await removeStoredFilePaths(markedForDeletion);
+            if (!(await markFileDeleted(docId, guard.userId))) {
+                throw new DeletionBlocked("FINAL_STATE_CHANGED");
+            }
         } catch (error: unknown) {
             await scheduleFileDeletionRetry(docId, error).catch(
-                (retryError: unknown) => {
+                () => {
                     console.error("Failed to schedule file deletion retry:", {
                         fileId: docId,
-                        error: retryError,
                     });
                 },
             );
@@ -97,7 +99,13 @@ export async function DELETE(
             { status: 200 }
         );
     } catch (error: unknown) {
-        console.error("Error deleting document:", error);
+        if (error instanceof DeletionBlocked) {
+            console.warn("FILE_DELETION_BLOCKED", { reason: error.message });
+            return NextResponse.json({ error: error.message === "FILE_REFERENCED_BY_REPORT"
+                ? "ไม่สามารถลบไฟล์นี้ได้ เนื่องจากไฟล์ถูกใช้ในรายงานโครงการ"
+                : "ไม่สามารถลบไฟล์ได้ กรุณาให้ผู้ดูแลตรวจสอบข้อมูลพื้นที่จัดเก็บและการอ้างอิง" }, { status: 409 });
+        }
+        console.error("FILE_DELETION_FAILED");
         return publicErrorResponse(error, "ไม่สามารถลบเอกสารได้");
     }
 }

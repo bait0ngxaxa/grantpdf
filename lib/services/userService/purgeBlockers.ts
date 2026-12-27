@@ -13,6 +13,12 @@ export function buildNoSharedProjectDataWhere(
     userId: number,
 ): Prisma.UserWhereInput {
     return {
+        coOwnedProjects: { none: {} },
+        projectReports: { none: {} },
+        files: { none: { OR: [
+            { project: { userId: { not: userId } } },
+            { projectReports: { some: {} } },
+        ] } },
         projects: {
             none: {
                 OR: [

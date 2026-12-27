@@ -18,18 +18,21 @@ vi.mock("@/lib/server/db", () => ({
 
 vi.mock("fs/promises", () => ({
     default: {
+        lstat: async () => ({ isFile: () => true, isDirectory: () => true, nlink: 1 }),
         unlink: mocks.unlink,
     },
     unlink: mocks.unlink,
+    lstat: async () => ({ isFile: () => true, isDirectory: () => true, nlink: 1 }),
 }));
 
 vi.mock("@/lib/server/storage", () => ({
-    getFullPathFromStoragePath: (storagePath: string): string =>
-        `C:\\storage\\${storagePath}`,
+    STORAGE_ROOT: "/storage",
+    getFullPathFromStoragePath: (raw: string) => "/" + raw,
 }));
 
-vi.mock("@/lib/services/fileService/queries", () => ({
+vi.mock("@/lib/services/fileService/admission", () => ({
     markFileDeleted: mocks.markFileDeleted,
+    loadAdmittedFile: async () => (await mocks.findMany())[0],
 }));
 
 vi.mock("@/lib/services/fileService/deletionRetry", () => ({
@@ -37,7 +40,7 @@ vi.mock("@/lib/services/fileService/deletionRetry", () => ({
 }));
 
 import { prisma } from "@/lib/server/db";
-import { markFileDeleted } from "@/lib/services/fileService/queries";
+import { markFileDeleted } from "@/lib/services/fileService/admission";
 import { reconcileDeletingFiles } from "@/lib/services/fileService/reconciliation";
 
 const mockedFindMany = vi.mocked(prisma.userFile.findMany);
@@ -79,6 +82,7 @@ describe("file deletion reconciliation", () => {
         expect(mockedFindMany).toHaveBeenCalledWith({
             where: {
                 deletionStatus: FILE_DELETION_STATUS.DELETING,
+                AND: { OR: [{ deletionLastError: null }, { deletionLastError: { not: { startsWith: "REVIEW:" } } }] },
                 OR: [
                     {
                         deletionNextAttemptAt: {
@@ -103,23 +107,15 @@ describe("file deletion reconciliation", () => {
             select: {
                 id: true,
                 userId: true,
-                storagePath: true,
-                updated_at: true,
-                attachmentFiles: {
-                    select: {
-                        filePath: true,
-                        fileSize: true,
-                    },
-                },
             },
         });
         expect(mockedUnlink).toHaveBeenNthCalledWith(
             1,
-            "C:\\storage\\storage/documents/doc.pdf",
+            "/storage/documents/doc.pdf",
         );
         expect(mockedUnlink).toHaveBeenNthCalledWith(
             2,
-            "C:\\storage\\storage/attachments/copied.pdf",
+            "/storage/attachments/copied.pdf",
         );
         expect(mockedMarkFileDeleted).toHaveBeenCalledWith(11, 7);
         expect(mocks.scheduleFileDeletionRetry).not.toHaveBeenCalled();
@@ -210,5 +206,20 @@ describe("file deletion reconciliation", () => {
             expect.any(Error),
             new Date("2026-07-20T01:00:00.000Z"),
         );
+    });
+
+    it("records retry scheduling failure after a partial unlink", async () => {
+        const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        mockedFindMany.mockResolvedValue([{
+            id: 15, userId: 1, storagePath: "storage/documents/a",
+            attachmentFiles: [{ filePath: "storage/attachments/b", fileSize: 5 }],
+        }] as never);
+        mockedUnlink.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("IO"));
+        mocks.scheduleFileDeletionRetry.mockRejectedValueOnce(new Error("DB"));
+        expect((await reconcileDeletingFiles()).failed).toBe(1);
+        expect(mockedUnlink).toHaveBeenCalledTimes(2);
+        expect(mockedMarkFileDeleted).not.toHaveBeenCalled();
+        expect(log).toHaveBeenCalledWith("Failed to schedule file deletion retry:", { fileId: 15 });
+        log.mockRestore();
     });
 });

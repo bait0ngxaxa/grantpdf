@@ -39,6 +39,7 @@ const mockedTransaction = vi.mocked(prisma.$transaction);
 
 function createTransactionClient(): Record<string, unknown> {
     return {
+        $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
         user: {
             deleteMany: mocks.userDeleteMany,
         },
@@ -157,7 +158,7 @@ describe("purgeDeletedUsers shared-project safety", () => {
             failed: 0,
         });
 
-        expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(7);
+        expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(7, expect.any(Date));
         expect(mocks.reconcileDeletingFiles).toHaveBeenCalledWith({
             userId: 7,
             now: expect.any(Date),
@@ -204,16 +205,15 @@ describe("purgeDeletedUsers shared-project safety", () => {
             failed: 1,
         });
 
-        expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(8);
-        expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(9);
-        expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(10);
+        expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(8, expect.any(Date));
+        expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(9, expect.any(Date));
+        expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(10, expect.any(Date));
         expect(mocks.reconcileDeletingFiles).toHaveBeenCalledTimes(2);
         expect(mocks.userDeleteMany).toHaveBeenCalledTimes(2);
         expect(mocks.invalidateDashboardStats).toHaveBeenCalledWith([8]);
         expect(warnSpy).toHaveBeenCalledOnce();
-        expect(errorSpy).toHaveBeenCalledWith("User purge failed:", {
+        expect(errorSpy).toHaveBeenCalledWith("USER_PURGE_FAILED", {
             userId: 10,
-            error: expect.any(Error),
         });
     });
 });

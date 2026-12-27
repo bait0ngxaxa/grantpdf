@@ -39,6 +39,7 @@ const mockedTransaction = vi.mocked(prisma.$transaction);
 
 function createTransactionClient(): Record<string, unknown> {
     return {
+        $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
         user: {
             deleteMany: mocks.userDeleteMany,
         },
@@ -86,7 +87,7 @@ describe("purgeDeletedUsers", () => {
             failed: 0,
         });
 
-        expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(7);
+        expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(7, expect.any(Date));
         expect(mocks.userFindMany).toHaveBeenCalledWith({
             where: {
                 status: "deleted",
@@ -113,6 +114,9 @@ describe("purgeDeletedUsers", () => {
                         deletionStatus: { not: "deleted" },
                     },
                 },
+                storageUsedBytes: BigInt(0),
+                AND: { coOwnedProjects: { none: {} }, projectReports: { none: {} },
+                    files: { none: { OR: [{ project: { userId: { not: 7 } } }, { projectReports: { some: {} } }] } },
                 projects: {
                     none: {
                         OR: [
@@ -129,7 +133,7 @@ describe("purgeDeletedUsers", () => {
                             },
                         ],
                     },
-                },
+                } },
             },
         });
         expect(mocks.auditCreate).toHaveBeenCalledWith({

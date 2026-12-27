@@ -47,7 +47,7 @@ describe("file deletion retry scheduling", () => {
             data: {
                 deletionAttempts: { increment: 1 },
                 deletionNextAttemptAt: new Date("2026-07-20T01:01:00.000Z"),
-                deletionLastError: "storage unavailable",
+                deletionLastError: "UNVERIFIED_RETRY",
             },
         });
     });

@@ -1,7 +1,7 @@
+import { DeletionBlocked, REVIEW } from "./deletionState";
 import { prisma } from "@/lib/server/db";
 import { FILE_DELETION_STATUS } from "@/lib/shared/constants";
-import type { FileForDeletion } from "@/lib/domain/files/types";
-import { markFileDeleted } from "./queries";
+import { loadAdmittedFile, markFileDeleted } from "./admission";
 import { removeStoredFilePaths } from "./deletionStorage";
 import { scheduleFileDeletionRetry } from "./deletionRetry";
 
@@ -22,8 +22,7 @@ export interface FileDeletionReconciliationResult {
     failed: number;
 }
 
-interface DeletingFileCandidate
-    extends Pick<FileForDeletion, "storagePath" | "attachmentFiles"> {
+interface DeletingFileCandidate {
     id: number;
     userId: number;
 }
@@ -51,6 +50,7 @@ async function findDeletingFiles(
         where: {
             ...(userId === undefined ? {} : { userId }),
             deletionStatus: FILE_DELETION_STATUS.DELETING,
+            AND: { OR: [{ deletionLastError: null }, { deletionLastError: { not: { startsWith: REVIEW } } }] },
             OR: [
                 { deletionNextAttemptAt: { lte: now } },
                 {
@@ -67,14 +67,6 @@ async function findDeletingFiles(
         select: {
             id: true,
             userId: true,
-            storagePath: true,
-            updated_at: true,
-            attachmentFiles: {
-                select: {
-                    filePath: true,
-                    fileSize: true,
-                },
-            },
         },
     });
 }
@@ -95,9 +87,13 @@ export async function reconcileDeletingFiles(
 
     for (const candidate of candidates) {
         try {
-            await removeStoredFilePaths(candidate);
+            const file = await loadAdmittedFile(candidate.id, candidate.userId);
+            if (!file) continue;
+            await removeStoredFilePaths(file);
             if (await markFileDeleted(candidate.id, candidate.userId)) {
                 completed += 1;
+            } else {
+                failed += 1;
             }
         } catch (error: unknown) {
             failed += 1;
@@ -105,15 +101,14 @@ export async function reconcileDeletingFiles(
                 candidate.id,
                 error,
                 now,
-            ).catch((retryError: unknown) => {
+            ).catch(() => {
                 console.error("Failed to schedule file deletion retry:", {
                     fileId: candidate.id,
-                    error: retryError,
                 });
             });
             console.error("File deletion reconciliation failed:", {
                 fileId: candidate.id,
-                error,
+                reason: error instanceof DeletionBlocked ? error.message : "TRANSIENT",
             });
         }
     }
