@@ -177,6 +177,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         );
         if (!mimeValidation.valid) {
             await removeOwnedFile(staged);
+            staged = null;
             return NextResponse.json(
                 {
                     error: mimeValidation.error || "ประเภทไฟล์ไม่ถูกต้อง",
@@ -199,6 +200,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         );
         if (idempotency.type === "response") {
             await removeOwnedFile(staged);
+            staged = null;
             return idempotency.response;
         }
         const recordId = idempotency.recordId;

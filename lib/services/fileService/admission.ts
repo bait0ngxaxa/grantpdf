@@ -178,7 +178,10 @@ export async function markFileDeleted(id: number, userId: number, now = new Date
         if (!file || !(await lifecycleAllowsDeletion(tx, file, now))) return false;
         const reservedBytes = charge(file);
         const result = await tx.userFile.updateMany({
-            where: { ...where, projectReports: { none: {} } },
+            where: {
+                ...where, projectReports: { none: {} }, deletionAttempts: file.deletionAttempts,
+                OR: [{ deletionNextAttemptAt: null }, { deletionNextAttemptAt: { lte: now } }],
+            },
             data: { deletionStatus: State.DELETED, deletionNextAttemptAt: null, deletionLastError: null },
         });
         if (result.count !== 1) throw new DeletionBlocked("FINAL_STATE_CHANGED");

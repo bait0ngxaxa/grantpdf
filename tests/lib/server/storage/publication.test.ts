@@ -17,8 +17,9 @@ vi.mock("@/lib/server/storage", () => ({
     getFullPathFromStoragePath: (name: string) => join(root, name),
 }));
 vi.mock("@/lib/document/fixThaiwordUtils", () => ({ generateUniqueFilename: (name: string) => name }));
+const transaction = vi.hoisted(() => vi.fn(async (run: () => Promise<void>) => run()));
 vi.mock("@/lib/server/db", () => ({
-    prisma: { $transaction: async (run: () => Promise<void>) => run(), userFile: { findFirst: vi.fn() }, attachmentFile: { findFirst: vi.fn() } },
+    prisma: { $transaction: transaction, userFile: { findFirst: vi.fn() }, attachmentFile: { findFirst: vi.fn() } },
 }));
 
 let source: OwnedFile;
@@ -150,4 +151,28 @@ it("compensates earlier copies when a later attachment collides", async () => {
     expect(await fs.readFile(existing, "utf8")).toBe("other");
     expect(await fs.readdir(join(root, "tmp"))).toEqual([]);
     expect(await fs.readFile(temp, "utf8")).toBe("new");
+});
+
+it("keeps the actual published inode when commit acknowledgement is lost", async () => {
+    transaction.mockImplementationOnce(async run => {
+        await run();
+        throw io();
+    });
+    await expect(saveDocumentToStorage(Buffer.from("keep"), "saved", "pdf", async () => 1))
+        .rejects.toThrow("STORAGE_COMMIT_OUTCOME_UNKNOWN");
+    const published = join(root, "documents", "saved.pdf");
+    expect(await fs.readFile(published, "utf8")).toBe("keep");
+    expect((await fs.lstat(published)).nlink).toBe(1);
+    expect(await fs.readdir(join(root, "tmp"))).toEqual([]);
+});
+
+it("does not publish or remove a substituted junction", async () => {
+    await unlink(temp);
+    const dir = join(root, "other");
+    await fs.mkdir(dir);
+    await fs.symlink(dir, temp, "junction");
+    await expect(publishFile(source, final)).rejects.toThrow("STORAGE_IDENTITY_CHANGED");
+    await removeOwnedFile(source);
+    expect((await fs.lstat(temp)).isSymbolicLink()).toBe(true);
+    await expect(fs.lstat(final)).rejects.toMatchObject({ code: "ENOENT" });
 });

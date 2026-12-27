@@ -41,7 +41,8 @@ describe("file deletion lifecycle", () => {
     const aggregate = vi.fn();
     const file = {
         id: 11, userId: 7, projectId: null, projectReports: [], fileSize: BigInt(0),
-        attachmentFiles: [], storagePath: "documents/a", deletionStatus: "active", deletionLastError: "V1:ADMITTED",
+        attachmentFiles: [], storagePath: "documents/a", deletionStatus: "active", deletionAttempts: 0,
+        deletionLastError: "V1:ADMITTED",
     };
     const tx = {
         $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
@@ -116,9 +117,15 @@ describe("file deletion lifecycle", () => {
     });
 
     it("finalizes without decrement for uncharged primary and invalidates stats", async () => {
-        await expect(markFileDeleted(11, 7)).resolves.toBe(true);
+        const now = new Date("2031-02-01Z");
+        await expect(markFileDeleted(11, 7, now)).resolves.toBe(true);
         expect(mockedUpdateMany).toHaveBeenCalledWith({
-            where: { id: 11, userId: 7, deletionStatus: "deleting", deletionLastError: { in: ["V1:ADMITTED", "V1:RETRY", "V1:RETENTION"] }, projectReports: { none: {} } },
+            where: {
+                id: 11, userId: 7, deletionStatus: "deleting", deletionAttempts: 0,
+                deletionLastError: { in: ["V1:ADMITTED", "V1:RETRY", "V1:RETENTION"] },
+                OR: [{ deletionNextAttemptAt: null }, { deletionNextAttemptAt: { lte: now } }],
+                projectReports: { none: {} },
+            },
             data: { deletionStatus: "deleted", deletionNextAttemptAt: null, deletionLastError: null },
         });
         expect(mockedUserUpdateMany).not.toHaveBeenCalled();
