@@ -1,4 +1,4 @@
-import { ADMITTED, RETRY, admitted, DeletionBlocked } from "./deletionState";
+import { ADMITTED, RETRY, RETENTION, admitted, DeletionBlocked } from "./deletionState";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
 import { FILE_DELETION_STATUS as State, USER_LIFECYCLE_STATUS as User } from "@/lib/shared/constants";
@@ -10,6 +10,7 @@ import { assertExclusivePaths, canonicalPath, inspectPath } from "./deletionStor
 const select = {
     id: true, userId: true, projectId: true, storagePath: true, fileSize: true,
     deletionStatus: true, deletionLastError: true,
+    deletionAttempts: true, deletionNextAttemptAt: true,
     projectReports: { take: 1, select: { id: true } },
     attachmentFiles: { take: 101, select: { fileSize: true, filePath: true } },
 } as const;
@@ -114,9 +115,9 @@ export async function markUserFilesDeleting(userId: number, now: Date): Promise<
         const eligible = await tx.user.findFirst({
             where: { id: userId, status: User.DELETED, deletedAt: { not: null },
                 purgeAfter: { lte: now }, ...buildNoSharedProjectDataWhere(userId) },
-            select: { id: true },
+            select: { deletedAt: true, purgeAfter: true },
         });
-        if (!eligible) throw new DeletionBlocked("PURGE_RELATIONSHIP_OR_STATE");
+        if (!eligible?.deletedAt || !eligible.purgeAfter || !(eligible.deletedAt <= eligible.purgeAfter)) throw new DeletionBlocked("PURGE_RELATIONSHIP_OR_STATE");
         const files = await tx.userFile.findMany({
             where: { userId, deletionStatus: { not: State.DELETED } },
             orderBy: { id: "asc" }, take: 501, select,
@@ -126,32 +127,55 @@ export async function markUserFilesDeleting(userId: number, now: Date): Promise<
     });
 }
 
-export async function loadAdmittedFile(id: number, userId: number): Promise<Candidate | null> {
+// Runs under the quota owner's lock. Deferral is a guarded scheduling change,
+// never a failed attempt or an authorization to skip the next validation.
+async function lifecycleAllowsDeletion(
+    tx: Prisma.TransactionClient, file: Candidate, now: Date,
+): Promise<boolean> {
+    if (!admitted(file.deletionLastError)) throw new DeletionBlocked("UNVERIFIED_ADMISSION");
+    if (file.deletionNextAttemptAt && file.deletionNextAttemptAt > now) return false;
+    const account = await tx.user.findFirst({
+        where: { id: file.userId, OR: [
+            { status: User.ACTIVE, deletedAt: null },
+            { status: User.DELETED, purgeAfter: { gt: now } },
+            { status: User.DELETED, purgeAfter: { lte: now }, ...buildNoSharedProjectDataWhere(file.userId) },
+        ] },
+        select: { status: true, deletedAt: true, purgeAfter: true },
+    });
+    if (account?.status === User.ACTIVE && account.deletedAt === null) return true;
+    if (account?.status !== User.DELETED || !account.deletedAt || !account.purgeAfter ||
+        !(account.deletedAt <= now && account.deletedAt <= account.purgeAfter)) {
+        throw new DeletionBlocked("USER_STATE_OR_RELATIONSHIP");
+    }
+    if (account.purgeAfter <= now) return true;
+    const changed = await tx.userFile.updateMany({
+        where: {
+            id: file.id, userId: file.userId, deletionStatus: State.DELETING,
+            deletionLastError: file.deletionLastError, deletionAttempts: file.deletionAttempts,
+            OR: [{ deletionNextAttemptAt: null }, { deletionNextAttemptAt: { lte: now } }],
+        },
+        data: { deletionLastError: RETENTION, deletionNextAttemptAt: account.purgeAfter },
+    });
+    if (changed.count !== 1) throw new Error("DELETION_SCHEDULE_CHANGED");
+    return false;
+}
+
+export async function loadAdmittedFile(id: number, userId: number, now: Date): Promise<Candidate | null> {
     return prisma.$transaction(async tx => {
         await lockStorageUser(tx, userId);
         const file = await tx.userFile.findFirst({ where: { id, userId, deletionStatus: State.DELETING }, select });
-        if (file) {
-            const permitted = await tx.user.findFirst({
-                where: { id: userId, OR: [
-                    { status: User.ACTIVE, deletedAt: null },
-                    { status: User.DELETED, deletedAt: { not: null }, purgeAfter: { lte: new Date() },
-                        ...buildNoSharedProjectDataWhere(userId) },
-                ] },
-                select: { id: true },
-            });
-            if (!permitted) throw new DeletionBlocked("USER_STATE_OR_RELATIONSHIP");
-            await validate(tx, userId, [file]);
-        }
+        if (!file || !(await lifecycleAllowsDeletion(tx, file, now))) return null;
+        await validate(tx, userId, [file]);
         return file;
     });
 }
 
-export async function markFileDeleted(id: number, userId: number): Promise<boolean> {
+export async function markFileDeleted(id: number, userId: number, now = new Date()): Promise<boolean> {
     const deleted = await prisma.$transaction(async tx => {
         await lockStorageUser(tx, userId);
-        const where = { id, userId, deletionStatus: State.DELETING, deletionLastError: { in: [ADMITTED, RETRY] } };
+        const where = { id, userId, deletionStatus: State.DELETING, deletionLastError: { in: [ADMITTED, RETRY, RETENTION] } };
         const file = await tx.userFile.findFirst({ where, select });
-        if (!file) return false;
+        if (!file || !(await lifecycleAllowsDeletion(tx, file, now))) return false;
         const reservedBytes = charge(file);
         const result = await tx.userFile.updateMany({
             where: { ...where, projectReports: { none: {} } },

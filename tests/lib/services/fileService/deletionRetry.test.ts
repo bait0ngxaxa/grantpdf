@@ -31,7 +31,7 @@ describe("file deletion retry scheduling", () => {
     });
 
     it("schedules the first retry after one minute", async () => {
-        mocks.findFirst.mockResolvedValue({ deletionAttempts: 0 });
+        mocks.findFirst.mockResolvedValue({ deletionAttempts: 0, deletionLastError: null });
         const now = new Date("2026-07-20T01:00:00.000Z");
 
         await expect(
@@ -43,6 +43,8 @@ describe("file deletion retry scheduling", () => {
                 id: 11,
                 deletionStatus: FILE_DELETION_STATUS.DELETING,
                 deletionAttempts: 0,
+                deletionLastError: null,
+                OR: [{ deletionNextAttemptAt: null }, { deletionNextAttemptAt: { lte: now } }],
             },
             data: {
                 deletionAttempts: { increment: 1 },
@@ -65,6 +67,15 @@ describe("file deletion retry scheduling", () => {
                 }),
             }),
         );
+    });
+
+    it.each(["V1:RETENTION", "V1:RETRY", "REVIEW:FILE_SHARED_REFERENCE"])("preserves newer %s", async marker => {
+        mocks.findFirst.mockResolvedValue({
+            deletionAttempts: 1, deletionLastError: marker,
+            deletionNextAttemptAt: marker.startsWith("REVIEW:") ? null : new Date(200),
+        });
+        expect(await scheduleFileDeletionRetry(11, Error("late"), new Date(100))).toBe(false);
+        expect(mocks.updateMany).not.toHaveBeenCalled();
     });
 
     it("does not schedule a file that is no longer deleting", async () => {

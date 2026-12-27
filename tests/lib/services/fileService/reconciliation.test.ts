@@ -117,7 +117,7 @@ describe("file deletion reconciliation", () => {
             2,
             "/storage/attachments/copied.pdf",
         );
-        expect(mockedMarkFileDeleted).toHaveBeenCalledWith(11, 7);
+        expect(mockedMarkFileDeleted).toHaveBeenCalledWith(11, 7, new Date("2026-07-20T01:00:00.000Z"));
         expect(mocks.scheduleFileDeletionRetry).not.toHaveBeenCalled();
     });
 
@@ -177,7 +177,7 @@ describe("file deletion reconciliation", () => {
         });
 
         expect(result).toEqual({ scanned: 1, completed: 1, failed: 0 });
-        expect(mockedMarkFileDeleted).toHaveBeenCalledWith(13, 9);
+        expect(mockedMarkFileDeleted).toHaveBeenCalledWith(13, 9, new Date("2026-07-20T01:00:00.000Z"));
     });
 
     it("retries later when quota or final database transition fails", async () => {
@@ -200,7 +200,7 @@ describe("file deletion reconciliation", () => {
 
         expect(result).toEqual({ scanned: 1, completed: 0, failed: 1 });
         expect(mockedUnlink).toHaveBeenCalledOnce();
-        expect(mockedMarkFileDeleted).toHaveBeenCalledWith(14, 10);
+        expect(mockedMarkFileDeleted).toHaveBeenCalledWith(14, 10, new Date("2026-07-20T01:00:00.000Z"));
         expect(mocks.scheduleFileDeletionRetry).toHaveBeenCalledWith(
             14,
             expect.any(Error),

@@ -24,9 +24,10 @@ export async function scheduleFileDeletionRetry(
                 id,
                 deletionStatus: FILE_DELETION_STATUS.DELETING,
             },
-            select: { deletionAttempts: true, deletionLastError: true },
+            select: { deletionAttempts: true, deletionLastError: true, deletionNextAttemptAt: true },
         });
-        if (!file || file.deletionLastError?.startsWith(REVIEW)) return false;
+        if (!file || file.deletionLastError?.startsWith(REVIEW) ||
+            (file.deletionNextAttemptAt && file.deletionNextAttemptAt > now)) return false;
 
         const blocked = error instanceof DeletionBlocked;
         const nextAttemptAt = blocked ? null : new Date(
@@ -37,6 +38,8 @@ export async function scheduleFileDeletionRetry(
                 id,
                 deletionStatus: FILE_DELETION_STATUS.DELETING,
                 deletionAttempts: file.deletionAttempts,
+                deletionLastError: file.deletionLastError,
+                OR: [{ deletionNextAttemptAt: null }, { deletionNextAttemptAt: { lte: now } }],
             },
             data: {
                 deletionAttempts: { increment: 1 },

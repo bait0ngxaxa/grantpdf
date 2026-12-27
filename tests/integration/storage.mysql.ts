@@ -1,3 +1,4 @@
+import { scheduleFileDeletionRetry } from "@/lib/services/fileService/deletionRetry";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -313,4 +314,88 @@ it("purges independent admitted storage after reconciliation", async () => {
     await purgeDeletedUsers({ now });
     expect(await prisma.user.findUnique({ where: { id: userId } })).toBeNull();
     await expect(readFile(join(root, f.storagePath))).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+const waiting = new Date("2031-02-02T00:00:00Z");
+const due = new Date("2031-03-03T00:00:00Z");
+
+async function retained(partial: boolean) {
+    const userId = await user(9);
+    const f = await file(userId, null, 6, await content(6));
+    const extra = await content(3);
+    await attach(f.id, extra, 3);
+    expect(await markFileDeleting(f.id, userId)).toBeTruthy();
+    if (partial) {
+        await unlink(join(root, f.storagePath));
+        expect(await scheduleFileDeletionRetry(f.id, Error("IO"), now)).toBe(true);
+    }
+    await prisma.userFile.update({ where: { id: f.id }, data: { updated_at: now } });
+    await prisma.user.update({ where: { id: userId }, data: {
+        status: "deleted", deletedAt: new Date("2031-02-01Z"), purgeAfter: due,
+    } });
+    const row = () => prisma.userFile.findUniqueOrThrow({ where: { id: f.id } });
+    expect((await row()).deletionLastError).toBe(partial ? "V1:RETRY" : "V1:ADMITTED");
+    const run = (time: Date) => reconcileDeletingFiles({ userId, now: time });
+    expect(await run(waiting)).toEqual({ scanned: 1, failed: 0, completed: 0 });
+    expect((await run(waiting)).scanned).toBe(0);
+    expect((await run(new Date(due.getTime() - 1))).scanned).toBe(0);
+    expect(await row()).toMatchObject({ deletionStatus: "deleting", deletionAttempts: partial ? 1 : 0,
+        deletionLastError: "V1:RETENTION", deletionNextAttemptAt: due });
+    expect(await balance(userId)).toBe(BigInt(9));
+    expect(await readFile(join(root, extra))).toEqual(Buffer.alloc(3, 37));
+    if (!partial) expect(await readFile(join(root, f.storagePath))).toEqual(Buffer.alloc(6, 37));
+    return { userId, f, extra, run, row };
+}
+
+it.each([false, true])("resumes retained work with partial unlink=%s exactly once", async partial => {
+    const { userId, f, extra, row, run } = await retained(partial);
+    const independent = await user();
+    await expire(independent);
+    await purgeDeletedUsers({ now: waiting });
+    expect(await prisma.user.findUnique({ where: { id: independent } })).toBeNull();
+    expect(await balance(userId)).toBe(BigInt(9));
+    expect((await run(due)).completed).toBe(1);
+    expect((await row()).deletionStatus).toBe("deleted");
+    expect(await balance(userId)).toBe(BigInt(0));
+    expect(await markFileDeleted(f.id, userId, due)).toBe(false);
+    for (const p of [extra, f.storagePath]) await expect(readFile(join(root, p))).rejects.toMatchObject({ code: "ENOENT" });
+    await purgeDeletedUsers({ now: due });
+    expect(await prisma.user.findUnique({ where: { id: userId } })).toBeNull();
+});
+
+it("checks newly protected relationships at retention expiry", async () => {
+    const { userId, f, row, run } = await retained(false);
+    const projectId = await project(await user());
+    await prisma.userFile.update({ where: { id: f.id }, data: { projectId } });
+    expect((await run(due)).failed).toBe(1);
+    await purgeDeletedUsers({ now: due });
+    expect((await row()).deletionLastError).toBe("REVIEW:USER_STATE_OR_RELATIONSHIP");
+    expect((await run(due)).scanned).toBe(0);
+    expect(await balance(userId)).toBe(BigInt(9));
+    expect(await readFile(join(root, f.storagePath))).toEqual(Buffer.alloc(6, 37));
+});
+
+it("serializes purge and recovery at the retention deadline", async () => {
+    const { userId, f, run } = await retained(false);
+    const results = await contend(userId, [
+        async () => { await run(due); },
+        async () => { await purgeDeletedUsers({ now: due }); },
+    ]);
+    expect(results.every(r => r.status === "fulfilled")).toBe(true);
+    await purgeDeletedUsers({ now: due });
+    expect(await prisma.user.findUnique({ where: { id: userId } })).toBeNull();
+    await expect(readFile(join(root, f.storagePath))).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("a late retry cannot overwrite a completed deletion", async () => {
+    const { userId, f, extra, row } = await retained(true);
+    await unlink(join(root, extra));
+    const results = await contend(userId, [
+        () => markFileDeleted(f.id, userId, due),
+        () => scheduleFileDeletionRetry(f.id, Error("IO"), due),
+    ]);
+    expect(results.every(r => r.status === "fulfilled")).toBe(true);
+    await reconcileDeletingFiles({ userId, now: new Date(due.getTime() + 3600000) });
+    expect(await row()).toMatchObject({ deletionStatus: "deleted", deletionLastError: null, deletionNextAttemptAt: null });
+    expect(await balance(userId)).toBe(BigInt(0));
 });

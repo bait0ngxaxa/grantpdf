@@ -1,3 +1,4 @@
+import { loadAdmittedFile } from "@/lib/services/fileService/admission";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FILE_DELETION_STATUS } from "@/lib/shared/constants";
 
@@ -40,7 +41,7 @@ describe("file deletion lifecycle", () => {
     const aggregate = vi.fn();
     const file = {
         id: 11, userId: 7, projectId: null, projectReports: [], fileSize: BigInt(0),
-        attachmentFiles: [], storagePath: "documents/a", deletionStatus: "active",
+        attachmentFiles: [], storagePath: "documents/a", deletionStatus: "active", deletionLastError: "V1:ADMITTED",
     };
     const tx = {
         $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
@@ -53,7 +54,7 @@ describe("file deletion lifecycle", () => {
             aggregate: vi.fn().mockResolvedValue({ _sum: { fileSize: null }, _min: { fileSize: null } }),
         },
         user: {
-            updateMany: mockedUserUpdateMany, findFirst: vi.fn().mockResolvedValue({ id: 7 }),
+            updateMany: mockedUserUpdateMany, findFirst: vi.fn().mockResolvedValue({ status: "active", deletedAt: null }),
             findUniqueOrThrow: vi.fn().mockResolvedValue({ storageUsedBytes: BigInt(0) }),
         },
     };
@@ -68,6 +69,32 @@ describe("file deletion lifecycle", () => {
         tx.userFile.findMany.mockResolvedValue([file]);
     });
 
+    it.each(["V1:ADMITTED", "V1:RETRY"])("defers %s without consuming an attempt", async marker => {
+        const deletedAt = new Date("2031-01-01Z");
+        const purgeAfter = new Date("2031-01-31Z");
+        mockedFindFirst.mockResolvedValue({ ...file, deletionStatus: "deleting", deletionLastError: marker,
+            deletionAttempts: marker === "V1:RETRY" ? 1 : 0, deletionNextAttemptAt: null } as never);
+        const now = new Date("2031-01-02Z");
+        tx.user.findFirst.mockResolvedValueOnce({ status: "deleted", deletedAt, purgeAfter });
+        expect(await loadAdmittedFile(11, 7, now)).toBeNull();
+        expect(mockedUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
+            data: { deletionLastError: "V1:RETENTION", deletionNextAttemptAt: purgeAfter },
+        }));
+        expect(mockedUserUpdateMany).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        { status: "deleted", deletedAt: null, purgeAfter: new Date(5) },
+        { status: "deleted", deletedAt: new Date(1), purgeAfter: null },
+        { status: "deleted", deletedAt: new Date(2), purgeAfter: new Date(1) },
+        { status: "deleted", deletedAt: new Date(1), purgeAfter: new Date(NaN) },
+        { status: "unknown", deletedAt: null, purgeAfter: null },
+    ])("blocks malformed lifecycle %j", async lifecycle => {
+        tx.user.findFirst.mockResolvedValueOnce(lifecycle);
+        await expect(loadAdmittedFile(11, 7, new Date(3))).rejects.toThrow("USER_STATE_OR_RELATIONSHIP");
+        expect(mockedUpdateMany).not.toHaveBeenCalled();
+    });
+
     it("claims only active files for the authenticated owner", async () => {
         await expect(markFileDeleting(11, 7)).resolves.toEqual(file);
         expect(mockedUpdateMany).toHaveBeenCalledWith({
@@ -77,6 +104,7 @@ describe("file deletion lifecycle", () => {
     });
 
     it("claims the entire checked purge set", async () => {
+        tx.user.findFirst.mockResolvedValueOnce({ deletedAt: new Date(0), purgeAfter: new Date(1) });
         await expect(markUserFilesDeleting(7, new Date())).resolves.toBe(1);
         expect(mockedUpdateMany).toHaveBeenCalledOnce();
     });
@@ -90,7 +118,7 @@ describe("file deletion lifecycle", () => {
     it("finalizes without decrement for uncharged primary and invalidates stats", async () => {
         await expect(markFileDeleted(11, 7)).resolves.toBe(true);
         expect(mockedUpdateMany).toHaveBeenCalledWith({
-            where: { id: 11, userId: 7, deletionStatus: "deleting", deletionLastError: { in: ["V1:ADMITTED", "V1:RETRY"] }, projectReports: { none: {} } },
+            where: { id: 11, userId: 7, deletionStatus: "deleting", deletionLastError: { in: ["V1:ADMITTED", "V1:RETRY", "V1:RETENTION"] }, projectReports: { none: {} } },
             data: { deletionStatus: "deleted", deletionNextAttemptAt: null, deletionLastError: null },
         });
         expect(mockedUserUpdateMany).not.toHaveBeenCalled();

@@ -87,10 +87,10 @@ export async function reconcileDeletingFiles(
 
     for (const candidate of candidates) {
         try {
-            const file = await loadAdmittedFile(candidate.id, candidate.userId);
+            const file = await loadAdmittedFile(candidate.id, candidate.userId, now);
             if (!file) continue;
             await removeStoredFilePaths(file);
-            if (await markFileDeleted(candidate.id, candidate.userId)) {
+            if (await markFileDeleted(candidate.id, candidate.userId, now)) {
                 completed += 1;
             } else {
                 failed += 1;
