@@ -1,6 +1,8 @@
+import { publishFile } from "@/lib/server/storage/publish";
+import { StorageCommitUnknown } from "@/lib/services/filePersistence";
 import { type NextRequest, NextResponse } from "next/server";
 import path from "path";
-import { rename, unlink } from "fs/promises";
+import { unlink } from "fs/promises";
 import { v4 as uuidv4 } from "uuid";
 import { isGuardError, requireUserSession } from "@/lib/server/auth/guards";
 import { prisma } from "@/lib/server/db";
@@ -118,10 +120,11 @@ async function persistReportFile(file: File): Promise<{
 
     const tempFilePath = getStoragePath("tmp", tempFileName);
     const finalFilePath = getStoragePath("reports", uniqueFileName);
-    let movedToFinalPath = false;
+    let ownsTemporary = false;
 
     try {
         const streamedFile = await streamFileToPath(file, tempFilePath);
+        ownsTemporary = true;
         const mimeValidation = validateDetectedFileMime(
             file.name,
             streamedFile.detectedMime,
@@ -134,8 +137,8 @@ async function persistReportFile(file: File): Promise<{
             );
         }
 
-        await rename(tempFilePath, finalFilePath);
-        movedToFinalPath = true;
+        await publishFile(tempFilePath, finalFilePath);
+        ownsTemporary = false;
 
         return {
             fileExtension: path.extname(file.name).substring(1).toLowerCase(),
@@ -143,7 +146,7 @@ async function persistReportFile(file: File): Promise<{
             finalFilePath,
         };
     } finally {
-        if (!movedToFinalPath) {
+        if (ownsTemporary) {
             await unlink(tempFilePath).catch(() => undefined);
         }
     }
@@ -172,6 +175,7 @@ export async function POST(
     req: NextRequest,
     context: RouteContext,
 ): Promise<NextResponse> {
+    let committed = false;
     let finalFilePath: string | null = null;
     let idempotencyRecordId: bigint | null = null;
     let idempotencyLeaseToken = "";
@@ -268,15 +272,20 @@ export async function POST(
             note: parsed.data.note,
             idempotency: idempotencyContext,
         });
+        committed = true;
 
-        const auditContext = buildAuditContext(guard.session, req);
-        logAudit("PROJECT_REPORT_SUBMIT", auditContext.actorUserId, {
-            userEmail: auditContext.actorEmail,
-            ip: auditContext.ip,
-            userAgent: auditContext.userAgent,
-            requestId: auditContext.requestId,
-            details: { projectId: projectId.toString(), reportId: report.id },
-        });
+        try {
+            const auditContext = buildAuditContext(guard.session, req);
+            logAudit("PROJECT_REPORT_SUBMIT", auditContext.actorUserId, {
+                userEmail: auditContext.actorEmail,
+                ip: auditContext.ip,
+                userAgent: auditContext.userAgent,
+                requestId: auditContext.requestId,
+                details: { projectId: projectId.toString(), reportId: report.id },
+            });
+        } catch {
+            console.error("STORAGE_POST_COMMIT_AUDIT_FAILED");
+        }
 
         const responseBody = {
             success: true,
@@ -289,8 +298,11 @@ export async function POST(
             { headers: rateLimitResult.headers },
         );
     } catch (error) {
+        if (committed || error instanceof StorageCommitUnknown) {
+            return publicErrorResponse(error, "ไม่สามารถยืนยันผลได้ กรุณาตรวจสอบรายการ");
+        }
         if (finalFilePath) {
-            await unlink(finalFilePath).catch(() => undefined);
+            await unlink(finalFilePath).catch(() => console.error("STORAGE_CLEANUP_FAILED"));
         }
         if (idempotencyRecordId !== null) {
             await failUploadIdempotency(
@@ -317,7 +329,7 @@ export async function POST(
                 });
             });
         }
-        console.error("Error submitting project report:", error);
+        console.error("REPORT_SUBMISSION_FAILED");
         return publicErrorResponse(error, "ไม่สามารถส่งรายงานโครงการได้");
     } finally {
         stopHeartbeat?.();

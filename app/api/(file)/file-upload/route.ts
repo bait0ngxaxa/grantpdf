@@ -1,9 +1,11 @@
+import { publishFile } from "@/lib/server/storage/publish";
+import { StorageCommitUnknown, lockFileAccess, persistStorage } from "@/lib/services/filePersistence";
 import { type NextRequest, NextResponse } from "next/server";
 import { getFileResourceUrls } from "@/lib/domain/files";
 import { isGuardError, requireUserSession } from "@/lib/server/auth/guards";
 import { prisma } from "@/lib/server/db";
 import path from "path";
-import { rename, unlink } from "fs/promises";
+import { unlink } from "fs/promises";
 import { v4 as uuidv4 } from "uuid";
 import {
     ensureStorageDir,
@@ -69,6 +71,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     let idempotencyRecordId: bigint | null = null;
     let idempotencyLeaseToken = "";
     let tempFilePath: string | null = null;
+    let committed = false;
     let finalFilePath: string | null = null;
     let stopHeartbeat: (() => void) | null = null;
     try {
@@ -158,14 +161,15 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
         await ensureStorageDir("tmp");
         await ensureStorageDir("attachments");
-        tempFilePath = getStoragePath("tmp", tempFileName);
-        finalFilePath = getStoragePath("attachments", uniqueFileName);
+        const temporary = getStoragePath("tmp", tempFileName);
+        const destination = getStoragePath("attachments", uniqueFileName);
         const relativeStoragePath = getRelativeStoragePath(
             "attachments",
             uniqueFileName
         );
 
-        const streamedFile = await streamFileToPath(file, tempFilePath);
+        const streamedFile = await streamFileToPath(file, temporary);
+        tempFilePath = temporary;
         const mimeValidation = validateDetectedFileMime(
             file.name,
             streamedFile.detectedMime,
@@ -206,8 +210,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             leaseToken,
         });
 
-        await rename(tempFilePath, finalFilePath);
-        const transactionResult = await prisma.$transaction(async (tx) => {
+        await publishFile(tempFilePath, destination);
+        finalFilePath = destination;
+        tempFilePath = null;
+        const transactionResult = await persistStorage(async (tx) => {
+            await lockFileAccess(tx, guard.userId, projectId);
             const hasStorageQuota = await reserveStorageQuota(
                 guard.userId,
                 fileSize,
@@ -262,7 +269,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
             return { createdFile, responseBody };
         });
-        await unlink(tempFilePath).catch(() => undefined);
+        committed = true;
 
         await invalidateDashboardStats([guard.userId]).catch(
             (statsError: unknown) => {
@@ -270,26 +277,33 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             },
         );
 
-        const auditContext = buildAuditContext(guard.session, request);
-        logAudit("FILE_UPLOAD", auditContext.actorUserId, {
-            userEmail: auditContext.actorEmail,
-            ip: auditContext.ip,
-            userAgent: auditContext.userAgent,
-            requestId: auditContext.requestId,
-            details: {
-                fileName: file.name,
-                fileId: transactionResult.createdFile.id.toString(),
-                projectId: projectId.toString(),
-            },
-        });
+        try {
+            const auditContext = buildAuditContext(guard.session, request);
+            logAudit("FILE_UPLOAD", auditContext.actorUserId, {
+                userEmail: auditContext.actorEmail,
+                ip: auditContext.ip,
+                userAgent: auditContext.userAgent,
+                requestId: auditContext.requestId,
+                details: {
+                    fileName: file.name,
+                    fileId: transactionResult.createdFile.id.toString(),
+                    projectId: projectId.toString(),
+                },
+            });
+        } catch {
+            console.error("STORAGE_POST_COMMIT_AUDIT_FAILED");
+        }
 
         return NextResponse.json(transactionResult.responseBody);
     } catch (error) {
         if (tempFilePath) {
             await unlink(tempFilePath).catch(() => undefined);
         }
+        if (committed || error instanceof StorageCommitUnknown) {
+            return publicErrorResponse(error, "ไม่สามารถยืนยันผลได้ กรุณาตรวจสอบรายการ");
+        }
         if (finalFilePath) {
-            await unlink(finalFilePath).catch(() => undefined);
+            await unlink(finalFilePath).catch(() => console.error("STORAGE_CLEANUP_FAILED"));
         }
         if (idempotencyRecordId !== null) {
             await failUploadIdempotency(
@@ -313,7 +327,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
                 });
             });
         }
-        console.error("File upload error:", error);
+        console.error("FILE_UPLOAD_FAILED");
         return publicErrorResponse(error, "ไม่สามารถอัปโหลดไฟล์ได้");
     } finally {
         stopHeartbeat?.();

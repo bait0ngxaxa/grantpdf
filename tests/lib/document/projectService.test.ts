@@ -7,7 +7,7 @@ vi.mock("@/lib/server/db", () => ({
 }));
 
 vi.mock("@/lib/services/dashboardStatsCache", () => ({
-    invalidateDashboardStats: vi.fn(),
+    invalidateDashboardStats: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("@/lib/services/storageQuotaService", () => ({
@@ -19,6 +19,7 @@ import { createUserFileRecord } from "@/lib/document/projectService";
 import { reserveStorageQuota } from "@/lib/services/storageQuotaService";
 
 interface MockTransactionClient {
+    $queryRaw: ReturnType<typeof vi.fn>;
     project: {
         findUnique: ReturnType<typeof vi.fn>;
     };
@@ -36,6 +37,7 @@ interface MockTransactionClient {
 
 function createTransactionClient(): MockTransactionClient {
     return {
+        $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
         project: {
             findUnique: vi.fn(),
         },
@@ -71,7 +73,7 @@ describe("createUserFileRecord", () => {
             userId: 7,
             projectId: 88,
         });
-        tx.project.findUnique.mockResolvedValue({ name: "โครงการเอกสาร" });
+        tx.project.findUnique.mockResolvedValue({ userId: 7, name: "โครงการเอกสาร" });
         tx.user.findMany.mockResolvedValue([{ id: 1 }, { id: 5 }]);
         tx.notificationEvent.create.mockResolvedValue({ id: BigInt(1) });
         vi.mocked(reserveStorageQuota).mockResolvedValue(true);

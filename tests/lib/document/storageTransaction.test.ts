@@ -3,19 +3,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
     transaction: vi.fn(),
     writeFile: vi.fn(),
-    rename: vi.fn(),
+    link: vi.fn(),
     unlink: vi.fn(),
     ensureStorageDir: vi.fn(),
 }));
 
 vi.mock("@/lib/server/db", () => ({
-    prisma: { $transaction: mocks.transaction },
+    prisma: { $transaction: mocks.transaction, userFile: { findFirst: vi.fn() }, attachmentFile: { findFirst: vi.fn() } },
 }));
 
 vi.mock("fs/promises", () => ({
     default: {
         writeFile: mocks.writeFile,
-        rename: mocks.rename,
+        link: mocks.link,
+        lstat: async () => ({ isDirectory: () => true }),
         unlink: mocks.unlink,
     },
 }));
@@ -42,6 +43,7 @@ interface TransactionState {
 }
 
 interface FakeTransactionClient {
+    attachmentFile: { findFirst: () => Promise<null> };
     contractCounter: {
         createMany(args: {
             data: Array<{
@@ -61,6 +63,7 @@ interface FakeTransactionClient {
         }): Promise<{ currentNumber: number }>;
     };
     userFile: {
+        findFirst: () => Promise<null>;
         create(args: {
             data: { contractNumber: string };
         }): Promise<{ id: number }>;
@@ -125,7 +128,9 @@ function installSerializedTransactionStore(
                             return { currentNumber };
                         },
                     },
+                    attachmentFile: { findFirst: async () => null },
                     userFile: {
+                        findFirst: async () => null,
                         create: async ({ data }): Promise<{ id: number }> => {
                             const id = workingState.nextFileId;
                             workingState.nextFileId += 1;
@@ -186,6 +191,8 @@ async function persistAutoNumberedContract(
     return allocatedNumber;
 }
 
+const unusedPaths = { userFile: { findFirst: vi.fn() }, attachmentFile: { findFirst: vi.fn() } };
+
 describe("saveDocumentToStorageInTransaction", () => {
     beforeEach(() => {
         vi.clearAllMocks();
@@ -193,7 +200,7 @@ describe("saveDocumentToStorageInTransaction", () => {
         vi.setSystemTime(new Date("2026-08-09T03:00:00.000Z"));
         mocks.ensureStorageDir.mockResolvedValue(undefined);
         mocks.writeFile.mockResolvedValue(undefined);
-        mocks.rename.mockResolvedValue(undefined);
+        mocks.link.mockResolvedValue(undefined);
         mocks.unlink.mockResolvedValue(undefined);
     });
 
@@ -202,7 +209,7 @@ describe("saveDocumentToStorageInTransaction", () => {
     });
 
     it("prepares, persists, and completes the document with one transaction client", async () => {
-        const tx = { marker: "shared-transaction" };
+        const tx = { ...unusedPaths, marker: "shared-transaction" };
         mocks.transaction.mockImplementation(async (callback) =>
             callback(tx as never),
         );
@@ -231,8 +238,18 @@ describe("saveDocumentToStorageInTransaction", () => {
         expect(mocks.transaction).toHaveBeenCalledOnce();
     });
 
-    it("removes the staged and final files when the database commit fails", async () => {
-        const tx = { marker: "failed-transaction" };
+    it("cleans a known rollback and preserves the original error on cleanup failure", async () => {
+        mocks.transaction.mockImplementation(async callback => callback(unusedPaths));
+        mocks.unlink.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("CLEANUP_FAILED"));
+        await expect(saveDocumentToStorageInTransaction(
+            async () => new Uint8Array([1]), "Rollback", "docx",
+            async () => { throw new Error("INSERT_FAILED"); },
+        )).rejects.toThrow("INSERT_FAILED");
+        expect(mocks.unlink).toHaveBeenCalledWith("absolute/documents/unique-Rollback.docx");
+    });
+
+    it("preserves final content when commit acknowledgement fails", async () => {
+        const tx = { ...unusedPaths, marker: "failed-transaction" };
         mocks.transaction.mockImplementation(async (callback) => {
             await callback(tx as never);
             throw new Error("COMMIT_FAILED");
@@ -245,22 +262,22 @@ describe("saveDocumentToStorageInTransaction", () => {
                 "docx",
                 async () => 42,
             ),
-        ).rejects.toThrow("COMMIT_FAILED");
+        ).rejects.toThrow("STORAGE_COMMIT_OUTCOME_UNKNOWN");
 
         expect(mocks.unlink).toHaveBeenCalledWith(
             expect.stringContaining("absolute/tmp/tmp_"),
         );
-        expect(mocks.unlink).toHaveBeenCalledWith(
+        expect(mocks.unlink).not.toHaveBeenCalledWith(
             "absolute/documents/unique-Failed Contract.docx",
         );
     });
 
-    it("does not remove a pre-existing final path when rename fails", async () => {
-        const tx = { marker: "rename-failed-transaction" };
+    it("does not remove a pre-existing final path when link fails", async () => {
+        const tx = { ...unusedPaths, marker: "link-failed-transaction" };
         mocks.transaction.mockImplementation(async (callback) =>
             callback(tx as never),
         );
-        mocks.rename.mockRejectedValueOnce(new Error("DESTINATION_EXISTS"));
+        mocks.link.mockRejectedValueOnce(new Error("DESTINATION_EXISTS"));
 
         await expect(
             saveDocumentToStorageInTransaction(
@@ -287,7 +304,7 @@ describe("contract counter persistence", () => {
         vi.setSystemTime(new Date("2026-08-09T03:00:00.000Z"));
         mocks.ensureStorageDir.mockResolvedValue(undefined);
         mocks.writeFile.mockResolvedValue(undefined);
-        mocks.rename.mockResolvedValue(undefined);
+        mocks.link.mockResolvedValue(undefined);
         mocks.unlink.mockResolvedValue(undefined);
     });
 

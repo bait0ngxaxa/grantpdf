@@ -35,6 +35,8 @@ import { createProjectReportWithFile } from "@/lib/services/projectReportService
 const mockedTransaction = vi.mocked(prisma.$transaction);
 
 interface MockTransactionClient {
+    $queryRaw: ReturnType<typeof vi.fn>;
+    project: { findUnique: ReturnType<typeof vi.fn> };
     userFile: {
         create: ReturnType<typeof vi.fn>;
     };
@@ -45,6 +47,8 @@ interface MockTransactionClient {
 
 function createTransactionClient(): MockTransactionClient {
     return {
+        $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
+        project: { findUnique: vi.fn().mockResolvedValue({ userId: 7 }) },
         userFile: { create: mocks.userFileCreate },
         projectReport: { create: mocks.projectReportCreate },
     };
@@ -153,5 +157,20 @@ describe("createProjectReportWithFile idempotency", () => {
             createProjectReportWithFile(createParams(complete)),
         ).rejects.toThrow("COMPLETION_UNAVAILABLE");
         expect(mocks.invalidateDashboardStats).not.toHaveBeenCalled();
+    });
+
+    it.each(["insert", "notification"])("rolls back report %s failure before completion", async phase => {
+        const complete = vi.fn();
+        const failure = phase === "insert" ? mocks.projectReportCreate : mocks.notifyProjectReportSubmitted;
+        failure.mockRejectedValueOnce(new Error("REPORT_FAILED"));
+        await expect(createProjectReportWithFile(createParams(complete))).rejects.toThrow("REPORT_FAILED");
+        expect(complete).not.toHaveBeenCalled();
+        expect(mocks.invalidateDashboardStats).not.toHaveBeenCalled();
+    });
+
+    it("returns committed report when cache invalidation fails", async () => {
+        mocks.invalidateDashboardStats.mockRejectedValueOnce(new Error("cache"));
+        expect((await createProjectReportWithFile(createParams(vi.fn()))).id).toBe("41");
+        expect(mocks.reserveStorageQuota).toHaveBeenCalledOnce();
     });
 });

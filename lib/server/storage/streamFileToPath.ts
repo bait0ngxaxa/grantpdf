@@ -48,24 +48,25 @@ export async function streamFileToPath(
     );
     const hashingStream = new HashingTransform();
 
+    let owned = false;
+    const destination = createWriteStream(destinationPath, { flags: "wx" });
+    destination.once("open", () => { owned = true; });
     try {
         await pipeline(
             nodeDetectionStream,
             hashingStream,
-            createWriteStream(destinationPath, { flags: "wx" }),
+            destination,
         );
-    } catch (error: unknown) {
-        await unlink(destinationPath).catch(() => undefined);
+        const officeStructure = isOfficeOpenXmlExtension(file.name)
+            ? await validateOfficeOpenXmlFile(destinationPath, file.name)
+            : undefined;
+        return {
+            contentHash: hashingStream.getDigest(),
+            detectedMime,
+            ...(officeStructure ? { officeStructure } : {}),
+        };
+    } catch (error) {
+        if (owned) await unlink(destinationPath).catch(() => console.error("STORAGE_TEMP_CLEANUP_FAILED"));
         throw error;
     }
-
-    const officeStructure = isOfficeOpenXmlExtension(file.name)
-        ? await validateOfficeOpenXmlFile(destinationPath, file.name)
-        : undefined;
-
-    return {
-        contentHash: hashingStream.getDigest(),
-        detectedMime,
-        ...(officeStructure ? { officeStructure } : {}),
-    };
 }

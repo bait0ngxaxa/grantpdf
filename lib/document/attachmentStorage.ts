@@ -1,3 +1,5 @@
+import { publishFile } from "@/lib/server/storage/publish";
+import { constants } from "node:fs";
 import fs from "fs/promises";
 import {
     ensureStorageDir,
@@ -48,13 +50,15 @@ export async function copyAttachmentFiles(
             const destinationPath = getStoragePath("attachments", fileName);
             const relativePath = getRelativeStoragePath("attachments", fileName);
 
-            copiedPaths.push(relativePath);
-            temporaryPaths.push(temporaryRelativePath);
             await fs.copyFile(
                 getFullPathFromStoragePath(file.storagePath),
                 temporaryFilePath,
+                constants.COPYFILE_EXCL,
             );
-            await fs.rename(temporaryFilePath, destinationPath);
+            temporaryPaths.push(temporaryRelativePath);
+            await publishFile(temporaryFilePath, destinationPath);
+            temporaryPaths.pop();
+            copiedPaths.push(relativePath);
             copiedFiles.push({ ...file, storagePath: relativePath });
         }
 
@@ -72,7 +76,7 @@ export async function removeCopiedAttachmentFiles(
         paths.map(async (storagePath) => {
             await fs
                 .unlink(getFullPathFromStoragePath(storagePath))
-                .catch(() => undefined);
+                .catch(() => console.error("ATTACHMENT_CLEANUP_FAILED"));
         }),
     );
 }

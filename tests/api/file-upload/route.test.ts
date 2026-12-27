@@ -1,3 +1,8 @@
+import { unlink } from "fs/promises";
+import { logAudit } from "@/lib/server/audit/auditLog";
+import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
+import { NextResponse } from "next/server";
+vi.mock("@/lib/server/storage/publish", () => ({ publishFile: vi.fn() }));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NextRequest } from "next/server";
 
@@ -114,7 +119,7 @@ describe("file upload route resource guards", () => {
     beforeEach(async () => {
         vi.clearAllMocks();
         mockedTransaction.mockImplementation(async (callback) =>
-            callback({} as never),
+            callback({ $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]), project: { findUnique: vi.fn().mockResolvedValue({ userId: 7 }) }, } as never),
         );
         mockedGetStoragePath.mockImplementation(
             (type, fileName) => `${type}/${fileName}`,
@@ -203,7 +208,7 @@ describe("file upload route resource guards", () => {
         });
     });
 
-    it("does not return success when completion persistence fails", async () => {
+    it.each(["completion", "unknown", "cache", "audit", "response"])("protects upload ownership on %s failure", async phase => {
         const formData = new FormData();
         const file = new File(["file-content"], "document.pdf", {
             type: "application/pdf",
@@ -223,11 +228,15 @@ describe("file upload route resource guards", () => {
             description: null,
         } as never);
         mockedReserveStorageQuota.mockResolvedValue(true);
-        mockedCompleteDocumentIdempotency.mockRejectedValueOnce(
-            new Error("COMPLETION_UNAVAILABLE"),
-        );
-        mockedTransaction.mockImplementation(async (callback) =>
-            callback({
+        vi.mocked(invalidateDashboardStats).mockResolvedValue(undefined);
+        if (phase === "completion") mockedCompleteDocumentIdempotency.mockRejectedValueOnce(new Error("COMPLETION_UNAVAILABLE"));
+        if (phase === "cache") vi.mocked(invalidateDashboardStats).mockRejectedValueOnce(new Error("CACHE"));
+        if (phase === "audit") vi.mocked(logAudit).mockImplementationOnce(() => { throw Error("AUDIT"); });
+        if (phase === "response") vi.spyOn(NextResponse, "json").mockImplementationOnce(() => { throw Error("RESPONSE"); });
+        mockedTransaction.mockImplementation(async (callback) => {
+            const result = await callback({
+                project: { findUnique: vi.fn().mockResolvedValue({ userId: 7 }) },
+                $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
                 userFile: {
                     create: vi.fn().mockResolvedValue({
                         id: 88,
@@ -235,8 +244,10 @@ describe("file upload route resource guards", () => {
                         storagePath: "storage/attachments/document.pdf",
                     }),
                 },
-            } as never),
-        );
+            } as never);
+            if (phase === "unknown") throw Error("LOST_COMMIT_ACK");
+            return result;
+        });
 
         const request = {
             url: "http://localhost/api/file-upload",
@@ -250,8 +261,16 @@ describe("file upload route resource guards", () => {
 
         const response = await POST(request);
 
-        expect(response.status).toBe(500);
         expect(mockedCompleteDocumentIdempotency).toHaveBeenCalledOnce();
+        expect(mockedReserveStorageQuota).toHaveBeenCalledOnce();
+        if (phase !== "completion") {
+            expect(response.status).toBe(phase === "cache" || phase === "audit" ? 200 : phase === "unknown" ? 503 : 500);
+            expect(unlink).not.toHaveBeenCalled();
+            expect(mockedFailUploadIdempotency).not.toHaveBeenCalled();
+            return;
+        }
+        expect(response.status).toBe(500);
+        expect(unlink).toHaveBeenCalledWith(expect.stringContaining("attachments/"));
         expect(mockedFailUploadIdempotency).toHaveBeenCalledWith(
             BigInt(1),
             "lease-token",

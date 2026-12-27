@@ -1,6 +1,7 @@
+import { publishFile } from "@/lib/server/storage/publish";
 import fs from "fs/promises";
 import type { Prisma } from "@prisma/client";
-import { prisma } from "@/lib/server/db";
+import { persistStorage, StorageCommitUnknown } from "@/lib/services/filePersistence";
 import { generateUniqueFilename } from "./fixThaiwordUtils";
 import {
     ensureStorageDir,
@@ -78,18 +79,23 @@ async function prepareDocumentStorage(): Promise<void> {
 async function writeDocumentToStorage(
     outputBuffer: Uint8Array,
     paths: DocumentStoragePaths,
+    tx?: Prisma.TransactionClient,
 ): Promise<void> {
-    await fs.writeFile(paths.tempFilePath, Buffer.from(outputBuffer));
-    await fs.rename(paths.tempFilePath, paths.filePath);
+    await fs.writeFile(paths.tempFilePath, Buffer.from(outputBuffer), { flag: "wx" });
+    try {
+        await publishFile(paths.tempFilePath, paths.filePath, tx);
+    } catch (error) {
+        await fs.unlink(paths.tempFilePath).catch(() => console.error("STORAGE_TEMP_CLEANUP_FAILED"));
+        throw error;
+    }
 }
 
 async function cleanupDocumentStorage(
     paths: DocumentStoragePaths,
     removeFinalFile: boolean,
 ): Promise<void> {
-    await fs.unlink(paths.tempFilePath).catch(() => undefined);
     if (removeFinalFile) {
-        await fs.unlink(paths.filePath).catch(() => undefined);
+        await fs.unlink(paths.filePath).catch(() => console.error("STORAGE_CLEANUP_FAILED"));
     }
 }
 
@@ -133,7 +139,7 @@ export async function saveDocumentToStorage(
         movedToFinalPath = true;
 
         if (persistRecord) {
-            await prisma.$transaction(async (tx) => {
+            await persistStorage(async (tx) => {
                 resourceId = await persistDocumentRecord(
                     tx,
                     paths.relativeStoragePath,
@@ -143,7 +149,7 @@ export async function saveDocumentToStorage(
             });
         }
     } catch (error) {
-        await cleanupDocumentStorage(paths, movedToFinalPath);
+        if (!(error instanceof StorageCommitUnknown)) await cleanupDocumentStorage(paths, movedToFinalPath);
         throw error;
     }
 
@@ -157,7 +163,7 @@ export async function saveDocumentToStorage(
 /**
  * Keeps generated document metadata and idempotency completion in the same DB
  * transaction as caller-provided allocation work. Filesystem writes are
- * compensating operations and are removed when the transaction does not commit.
+ * compensating operations and are removed only on known rollback.
  */
 export async function saveDocumentToStorageInTransaction(
     createOutputBuffer: CreateOutputBufferCallback,
@@ -172,9 +178,9 @@ export async function saveDocumentToStorageInTransaction(
     let resourceId: number | null = null;
 
     try {
-        await prisma.$transaction(async (tx) => {
+        await persistStorage(async (tx) => {
             const outputBuffer = await createOutputBuffer(tx);
-            await writeDocumentToStorage(outputBuffer, paths);
+            await writeDocumentToStorage(outputBuffer, paths, tx);
             movedToFinalPath = true;
             const persistedResourceId = await persistRecord(
                 paths.relativeStoragePath,
@@ -188,7 +194,7 @@ export async function saveDocumentToStorageInTransaction(
             );
         });
     } catch (error) {
-        await cleanupDocumentStorage(paths, movedToFinalPath);
+        if (!(error instanceof StorageCommitUnknown)) await cleanupDocumentStorage(paths, movedToFinalPath);
         throw error;
     }
 

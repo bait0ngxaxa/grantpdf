@@ -99,7 +99,9 @@ describe("document project creation atomicity", () => {
         });
 
         const transactionClient = {
+            $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
             project: {
+                findUnique: vi.fn().mockResolvedValue({ userId: 7 }),
                 deleteMany: mocks.projectDeleteMany,
                 updateMany: mocks.projectUpdateMany,
             },
