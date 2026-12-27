@@ -5,7 +5,7 @@ import { getFileResourceUrls } from "@/lib/domain/files";
 import { isGuardError, requireUserSession } from "@/lib/server/auth/guards";
 import { prisma } from "@/lib/server/db";
 import path from "path";
-import { unlink } from "fs/promises";
+import { removeOwnedFile, type OwnedFile } from "@/lib/server/storage/ownedFile";
 import { v4 as uuidv4 } from "uuid";
 import {
     ensureStorageDir,
@@ -70,9 +70,9 @@ const generateUniqueFilename = (originalName: string): string => {
 export async function POST(request: NextRequest): Promise<NextResponse> {
     let idempotencyRecordId: bigint | null = null;
     let idempotencyLeaseToken = "";
-    let tempFilePath: string | null = null;
+    let staged: OwnedFile | null = null;
     let committed = false;
-    let finalFilePath: string | null = null;
+    let published: OwnedFile | null = null;
     let stopHeartbeat: (() => void) | null = null;
     try {
         const guard = await requireUserSession();
@@ -169,14 +169,14 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         );
 
         const streamedFile = await streamFileToPath(file, temporary);
-        tempFilePath = temporary;
+        staged = streamedFile.staged;
         const mimeValidation = validateDetectedFileMime(
             file.name,
             streamedFile.detectedMime,
             streamedFile.officeStructure,
         );
         if (!mimeValidation.valid) {
-            await unlink(tempFilePath).catch(() => undefined);
+            await removeOwnedFile(staged);
             return NextResponse.json(
                 {
                     error: mimeValidation.error || "ประเภทไฟล์ไม่ถูกต้อง",
@@ -198,7 +198,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             requestHash,
         );
         if (idempotency.type === "response") {
-            await unlink(tempFilePath).catch(() => undefined);
+            await removeOwnedFile(staged);
             return idempotency.response;
         }
         const recordId = idempotency.recordId;
@@ -210,9 +210,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             leaseToken,
         });
 
-        await publishFile(tempFilePath, destination);
-        finalFilePath = destination;
-        tempFilePath = null;
+        published = await publishFile(staged, destination);
+        staged = null;
         const transactionResult = await persistStorage(async (tx) => {
             await lockFileAccess(tx, guard.userId, projectId);
             const hasStorageQuota = await reserveStorageQuota(
@@ -296,14 +295,14 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
         return NextResponse.json(transactionResult.responseBody);
     } catch (error) {
-        if (tempFilePath) {
-            await unlink(tempFilePath).catch(() => undefined);
+        if (staged) {
+            await removeOwnedFile(staged);
         }
         if (committed || error instanceof StorageCommitUnknown) {
             return publicErrorResponse(error, "ไม่สามารถยืนยันผลได้ กรุณาตรวจสอบรายการ");
         }
-        if (finalFilePath) {
-            await unlink(finalFilePath).catch(() => console.error("STORAGE_CLEANUP_FAILED"));
+        if (published) {
+            await removeOwnedFile(published);
         }
         if (idempotencyRecordId !== null) {
             await failUploadIdempotency(

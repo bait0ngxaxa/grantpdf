@@ -1,6 +1,7 @@
+import { stageFile } from "@/lib/server/storage/ownedFile";
 import { scheduleFileDeletionRetry } from "@/lib/services/fileService/deletionRetry";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, lstat, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
@@ -177,7 +178,9 @@ it("serializes duplicate admission and resumes after partial unlink exactly once
     expect(results.filter(r => r.status === "fulfilled" && r.value)).toHaveLength(1);
     await unlink(join(root, f.storagePath));
     const temporary = await content(1);
-    await expect(publishFile(join(root, temporary), join(root, f.storagePath))).rejects.toThrow("STORAGE_PATH_RESERVED");
+    const path = join(root, temporary);
+    const { dev, ino } = await lstat(path, { bigint: true });
+    await expect(publishFile({ path, dev, ino }, join(root, f.storagePath))).rejects.toThrow("STORAGE_PATH_RESERVED");
     const retry = () => reconcileDeletingFiles({ userId, staleAfterMs: 0, now: new Date("2030-01-01") });
     const workers = await contend(userId, [retry, retry]);
     expect(workers.map(r => r.status === "fulfilled" && r.value.completed).sort()).toEqual([0, 1]);
@@ -398,4 +401,23 @@ it("a late retry cannot overwrite a completed deletion", async () => {
     await reconcileDeletingFiles({ userId, now: new Date(due.getTime() + 3600000) });
     expect(await row()).toMatchObject({ deletionStatus: "deleted", deletionLastError: null, deletionNextAttemptAt: null });
     expect(await balance(userId)).toBe(BigInt(0));
+});
+
+it("publishes, reserves and deletes a real single-link document", async () => {
+    const userId = await user();
+    const projectId = await project(userId);
+    const storagePath = "documents/" + randomUUID();
+    const temp = await stageFile(join(root, randomUUID()), handle => handle.writeFile("hello"));
+    const published = await publishFile(temp, join(root, storagePath));
+    expect((await lstat(published.path)).nlink).toBe(1);
+    const { id } = await createUserFileRecord({
+        userId, projectId, storagePath, fileSize: 5, originalFileName: "fixture",
+    });
+    expect(await balance(userId)).toBe(BigInt(5));
+    const admitted = await markFileDeleting(id, userId);
+    if (!admitted) throw Error("admission failed");
+    await removeStoredFilePaths(admitted);
+    expect(await markFileDeleted(id, userId)).toBe(true);
+    expect(await balance(userId)).toBe(BigInt(0));
+    await expect(readFile(published.path)).rejects.toMatchObject({ code: "ENOENT" });
 });

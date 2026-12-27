@@ -14,9 +14,20 @@ vi.mock("@/lib/server/db", () => ({
 
 vi.mock("fs/promises", () => ({
     default: {
-        writeFile: mocks.writeFile,
+        open: async () => ({
+            stat: async () => ({ dev: BigInt(1), ino: BigInt(2) }),
+            close: async () => undefined,
+            writeFile: mocks.writeFile,
+        }),
         link: mocks.link,
-        lstat: async () => ({ isDirectory: () => true }),
+        lstat: async (name: string, options?: object) => {
+            if (!options) return { isDirectory: () => true };
+            const detached = mocks.unlink.mock.calls.some(([p]) => p === name);
+            if (detached && name.includes("/tmp/")) throw Object.assign(Error(), { code: "ENOENT" });
+            const shared = mocks.link.mock.calls.some(([src, dest]) =>
+                (name === src || name === dest) && !mocks.unlink.mock.calls.some(([p]) => p === src));
+            return { isFile: () => true, dev: BigInt(1), ino: BigInt(2), nlink: BigInt(shared ? 2 : 1) };
+        },
         unlink: mocks.unlink,
     },
 }));

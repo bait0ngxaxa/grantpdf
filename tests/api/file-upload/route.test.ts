@@ -2,7 +2,7 @@ import { unlink } from "fs/promises";
 import { logAudit } from "@/lib/server/audit/auditLog";
 import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
 import { NextResponse } from "next/server";
-vi.mock("@/lib/server/storage/publish", () => ({ publishFile: vi.fn() }));
+vi.mock("@/lib/server/storage/publish", () => ({ publishFile: vi.fn(async (source, path) => ({ ...source, path })) }));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NextRequest } from "next/server";
 
@@ -71,7 +71,7 @@ vi.mock("fs/promises", () => {
     const rename = vi.fn().mockResolvedValue(undefined);
     const unlink = vi.fn().mockResolvedValue(undefined);
     return {
-        default: { rename, unlink },
+        default: { rename, unlink, lstat: async () => ({ isDirectory: () => true, isFile: () => true, dev: BigInt(1), ino: BigInt(1) }) },
         rename,
         unlink,
     };
@@ -128,6 +128,7 @@ describe("file upload route resource guards", () => {
             (type, fileName) => `storage/${type}/${fileName}`,
         );
         mockedStreamFileToPath.mockResolvedValue({
+            staged: { path: "tmp/owned", dev: BigInt(1), ino: BigInt(1) },
             contentHash: "content-hash",
             detectedMime: "application/pdf",
         });

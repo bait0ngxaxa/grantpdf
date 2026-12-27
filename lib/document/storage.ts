@@ -1,5 +1,5 @@
+import { removeOwnedFile, stageFile, type OwnedFile } from "@/lib/server/storage/ownedFile";
 import { publishFile } from "@/lib/server/storage/publish";
-import fs from "fs/promises";
 import type { Prisma } from "@prisma/client";
 import { persistStorage, StorageCommitUnknown } from "@/lib/services/filePersistence";
 import { generateUniqueFilename } from "./fixThaiwordUtils";
@@ -80,22 +80,13 @@ async function writeDocumentToStorage(
     outputBuffer: Uint8Array,
     paths: DocumentStoragePaths,
     tx?: Prisma.TransactionClient,
-): Promise<void> {
-    await fs.writeFile(paths.tempFilePath, Buffer.from(outputBuffer), { flag: "wx" });
+): Promise<OwnedFile> {
+    const staged = await stageFile(paths.tempFilePath, handle => handle.writeFile(outputBuffer));
     try {
-        await publishFile(paths.tempFilePath, paths.filePath, tx);
+        return await publishFile(staged, paths.filePath, tx);
     } catch (error) {
-        await fs.unlink(paths.tempFilePath).catch(() => console.error("STORAGE_TEMP_CLEANUP_FAILED"));
+        await removeOwnedFile(staged);
         throw error;
-    }
-}
-
-async function cleanupDocumentStorage(
-    paths: DocumentStoragePaths,
-    removeFinalFile: boolean,
-): Promise<void> {
-    if (removeFinalFile) {
-        await fs.unlink(paths.filePath).catch(() => console.error("STORAGE_CLEANUP_FAILED"));
     }
 }
 
@@ -132,11 +123,10 @@ export async function saveDocumentToStorage(
 ): Promise<DocumentSaveResult> {
     const paths = createDocumentStoragePaths(fileName, extension);
     await prepareDocumentStorage();
-    let movedToFinalPath = false;
+    let published: OwnedFile | undefined;
     let resourceId: number | null = null;
     try {
-        await writeDocumentToStorage(outputBuffer, paths);
-        movedToFinalPath = true;
+        published = await writeDocumentToStorage(outputBuffer, paths);
 
         if (persistRecord) {
             await persistStorage(async (tx) => {
@@ -149,7 +139,7 @@ export async function saveDocumentToStorage(
             });
         }
     } catch (error) {
-        if (!(error instanceof StorageCommitUnknown)) await cleanupDocumentStorage(paths, movedToFinalPath);
+        if (published && !(error instanceof StorageCommitUnknown)) await removeOwnedFile(published);
         throw error;
     }
 
@@ -174,14 +164,13 @@ export async function saveDocumentToStorageInTransaction(
 ): Promise<DocumentSaveResult> {
     const paths = createDocumentStoragePaths(fileName, extension);
     await prepareDocumentStorage();
-    let movedToFinalPath = false;
+    let published: OwnedFile | undefined;
     let resourceId: number | null = null;
 
     try {
         await persistStorage(async (tx) => {
             const outputBuffer = await createOutputBuffer(tx);
-            await writeDocumentToStorage(outputBuffer, paths, tx);
-            movedToFinalPath = true;
+            published = await writeDocumentToStorage(outputBuffer, paths, tx);
             const persistedResourceId = await persistRecord(
                 paths.relativeStoragePath,
                 tx,
@@ -194,7 +183,7 @@ export async function saveDocumentToStorageInTransaction(
             );
         });
     } catch (error) {
-        if (!(error instanceof StorageCommitUnknown)) await cleanupDocumentStorage(paths, movedToFinalPath);
+        if (published && !(error instanceof StorageCommitUnknown)) await removeOwnedFile(published);
         throw error;
     }
 

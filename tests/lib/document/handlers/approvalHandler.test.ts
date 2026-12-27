@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+vi.mock("@/lib/server/storage/ownedFile", () => ({ copyToStage: mocks.copyFile, removeOwnedFile: mocks.unlink }));
 vi.mock("@/lib/server/storage/publish", () => ({ publishFile: mocks.rename }));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Prisma } from "@prisma/client";
@@ -144,8 +144,8 @@ describe("approval handler attachment storage", () => {
             },
         ] as never);
         mocks.stat.mockResolvedValue({ size: 128 } as never);
-        mocks.copyFile.mockResolvedValue(undefined);
-        mocks.rename.mockResolvedValue(undefined);
+        mocks.copyFile.mockImplementation(async (_source, temp) => temp);
+        mocks.rename.mockImplementation(async (_source, dest) => dest);
         mocks.unlink.mockResolvedValue(undefined);
         mocks.reserveStorageQuota.mockResolvedValue(true);
         mocks.userFileCreate.mockImplementation(
@@ -243,7 +243,6 @@ describe("approval handler attachment storage", () => {
         expect(mocks.copyFile).toHaveBeenCalledWith(
             "storage/attachments/source.pdf",
             "storage/tmp/tmp_copied-source.pdf",
-            constants.COPYFILE_EXCL,
         );
         expect(mocks.rename).toHaveBeenCalledWith(
             "storage/tmp/tmp_copied-source.pdf",

@@ -74,6 +74,7 @@ describe("streamFileToPath", () => {
             .digest("hex");
 
         expect(metadata).toEqual({
+            staged: { path: destination, dev: expect.any(BigInt), ino: expect.any(BigInt) },
             contentHash: expectedHash,
             detectedMime: "application/pdf",
         });
