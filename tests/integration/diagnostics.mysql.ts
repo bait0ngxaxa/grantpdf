@@ -490,3 +490,58 @@ it("explains relationship, aggregation and JSON projections on the disposable se
         await reader.$disconnect();
     }
 }, 30000);
+
+it("D05 projects safe categories and matches worker selection on the same rows", async () => {
+    const { reconcileDeletingFiles } = await import("@/lib/services/fileService/reconciliation");
+    const { prisma } = await import("@/lib/server/db");
+    const baseline = diagnose("--sample-limit=0").D05;
+    const account = await db.user.create({ data: {
+        name: "protocol", email: "protocol@example.invalid", password: "disabled",
+    } });
+    try {
+        const past = new Date("2020-01-01Z");
+        const future = new Date("2037-01-01Z");
+        const rows: [string | null, number, Date | null, Date][] = [
+            ["V1:ADMITTED", 0, null, future],
+            ["V1:ADMITTED", 0, null, past],
+            ["V1:RETRY", 1, future, past],
+            ["V1:RETRY", 1, past, past],
+            ["V1:RETENTION", 0, future, past],
+            ["V1:RETENTION", 1, past, past],
+            ["REVIEW:FILE_SHARED_REFERENCE", 1, null, past],
+            ["REVIEW:UNVERIFIED_ADMISSION", 1, past, past],
+            [null, 0, null, past],
+            ["/private-fixture/sensitive-body", 1, past, past],
+            ["V9:private-fixture", 0, null, past],
+            ["v1:admitted", 0, null, past],
+        ];
+        await db.userFile.createMany({
+            data: rows.map(([deletionLastError, deletionAttempts, deletionNextAttemptAt, updated_at], i) => ({
+                userId: account.id, originalFileName: "private-fixture", fileExtension: "pdf",
+                // Deliberately unsupported location prevents any filesystem operations.
+                storagePath: "unsupported/private-fixture-" + i, deletionStatus: "deleting",
+                deletionLastError, deletionAttempts, deletionNextAttemptAt, updated_at,
+            })),
+        });
+        const check = inspect(["--sample-limit=0"]).D05;
+        const added = (key: string) => Number(check.metrics[key] ?? 0) - Number(baseline[key] ?? 0);
+        expect(check.samples).toEqual([]);
+        expect(check.severity).toBe("HIGH");
+        expect(added("manualReviewRequired")).toBe(2);
+        expect(added("unverifiedAdmission")).toBe(4);
+        expect(added("admitted")).toBe(2);
+        expect(added("eligibleForRetry")).toBe(3);
+        expect(added("lifecycleDeferred")).toBe(1);
+        expect(added("workerSelectable")).toBe(7);
+        expect(execute(["--sample-limit=100"], 1, "text")).toContain("manualReviewRequired");
+        const result = await reconcileDeletingFiles({ userId: account.id, now: new Date("2031-01-01Z") });
+        expect(result.scanned).toBe(added("workerSelectable"));
+        expect(result.completed).toBe(0);
+        expect(await db.userFile.count({ where: {
+            userId: account.id, deletionLastError: "REVIEW:UNVERIFIED_ADMISSION",
+        } })).toBe(5);
+    } finally {
+        await db.user.delete({ where: { id: account.id } });
+        await prisma.$disconnect();
+    }
+}, 30000);

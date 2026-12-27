@@ -3,7 +3,7 @@ const definitions = [
     ["User purge baseline", "Check deletion timestamps and purge deadlines."],
     ["Cross-owner file purge risk", "Review uploader purge before project files are lost."],
     ["Cross-owner report purge risk", "Review cascades through submitter and primary file."],
-    ["Deletion health", "Inspect retry scheduling and five-minute stale work."],
+    ["Deletion health", "Separate worker selection, retention waits and manual review. Verify admission before deletion."],
     ["Active physical files", "Verify mount and access before investigating missing files."],
     ["Orphan candidates", "Recheck old paths against backups and concurrent uploads."],
     ["Storage metadata", "Compare legacy zero sizes and shared references with storage."],
