@@ -42,21 +42,47 @@ printf 'exit %s\n' "$rc"
 | --- | --- |
 | D01 | จำนวนบัญชี โปรแกรม โครงการ สมาชิก ไฟล์ เอกสารแนบ รายงาน session แยกการเพิกถอน หมุนและหมดอายุ งาน idempotency การแจ้งเตือน ผู้รับ และ audit ตามที่อ่านได้ |
 | D02 | บัญชี deleted รอ purge ถึงกำหนด หรือสถานะกับเวลาไม่ตรงกัน deletedBy อาจกลายเป็น null ได้ |
-| D03 | ผู้ฝากไฟล์ที่ถูกลบเป็นคนละคนกับเจ้าของโครงการ รวมอดีต co-owner ทุกสถานะ ให้ตรวจ eligible ที่ยังไม่ลบไฟล์ก่อน |
-| D04 | ความเสี่ยง Cascade ผ่านผู้ส่งรายงานและผ่านไฟล์ แยกสถานะรายงานและไฟล์ รายงานเดียวอาจเสี่ยงสองทาง |
+| D03 | ตรวจไฟล์ข้ามเจ้าของ รวมอดีต co-owner นับไฟล์ครั้งเดียวแม้มีหลายรายงาน active ที่ถึงเวลา purge เป็น HIGH ที่รอกำหนดเป็น MEDIUM ส่วน deleting เป็น HIGH เพราะ worker ทำต่อได้ deleted ที่ยังมีรายงานเป็น HIGH จาก Cascade ถ้าไม่มีรายงานให้นับเป็น historicalMetadata โดยไม่เพิ่ม finding |
+| D04 | ความเสี่ยง Cascade ผ่านผู้ส่งรายงานและผ่านไฟล์ แยกสถานะรายงานและไฟล์ รายงานเดียวอาจเสี่ยงสองทาง D03 นับไฟล์ ส่วน D04 นับรายงาน จึงห้ามบวกสองจำนวนนี้เป็นยอดความเสียหาย |
 | D05 | deleting ระหว่างทำงาน รอ retry ถึงกำหนด หรือไม่มีนัดและไม่อัปเดตอย่างน้อย 5 นาที รวม updated_at ว่าง ล้มเหลวซ้ำตั้งแต่ 2 ครั้ง |
-| D06 | deep ตรวจไฟล์ active และแนบ แยก ENOENT สิทธิ์ path ผิด symlink directory และ I/O หาก mount เปลี่ยนหรือยืนยันไฟล์ active ไม่ได้เลยเมื่อพบ ENOENT ให้ตรวจ volume ก่อนสรุป |
-| D07 | deep เทียบ documents, attachments, reports กับ path ทุกสถานะทั้งสองตาราง รวม path เก่าและสำเนา ตัด prefix storage และปรับ slash ไม่รวม tmp พักไฟล์ที่ birthtime, ctime หรือ mtime ยังไม่ครบ 24 ชั่วโมงเพื่อเผื่อ upload ตัวอย่างเป็น SHA-256 ของ path สัมพัทธ์ 24 หลักแรก ต้องตรวจซ้ำกับประวัติและ backup ก่อนพิจารณา cleanup ทุกครั้ง |
+| D06 | deep ตรวจไฟล์ active และแนบ แยก ENOENT สิทธิ์ path ผิด symlink directory และ I/O ดูหลักฐานรายโฟลเดอร์ที่ metrics.directories |
+| D07 | deep ข้ามโฟลเดอร์ที่ยืนยันไม่ได้ ดู metrics.directories เทียบ documents, attachments, reports กับ path ทุกสถานะทั้งสองตาราง รวม path เก่าและสำเนา ตัด prefix storage และปรับ slash ไม่รวม tmp พักไฟล์ที่ birthtime, ctime หรือ mtime ยังไม่ครบ 24 ชั่วโมงเพื่อเผื่อ upload ตัวอย่างเป็น SHA-256 ของ path สัมพัทธ์ 24 หลักแรก ต้องตรวจซ้ำกับประวัติและ backup ก่อนพิจารณา cleanup ทุกครั้ง |
 | D08 | ขนาดศูนย์ ขนาดแนบผิดปกติ path ซ้ำ metadata ผิด และขนาดจริงต่างใน deep migration 20260718152000 เพิ่มค่าเริ่มต้น 0 จึงสรุปว่าไฟล์ว่างไม่ได้ |
 | D09 | recordedBytes เทียบ logicalBytes ตามผู้ฝาก รวม primary และแนบแต่ละครั้งที่จองใน active และ deleting ตัด deleted หลัง release ตรวจเกิน 1 GiB และความเสี่ยงคืนโควตาไม่ได้ deep รวม observedDistinctReferencedBytes ตาม path ไม่ซ้ำที่พบทุกสถานะทั้งระบบ ไม่ใช่พื้นที่ดิสก์ทั้งหมดหรือยอดเรียกเก็บต่อคน path ร่วม ไฟล์หาย และข้อมูลเก่าต้องตรวจย้อนหลัง **ก่อน backfill** |
 | D10 | ตรวจไฟล์หลักหาย ไม่ active โครงการหรือผู้ส่งไม่ตรง และใช้ไฟล์ร่วม การส่งโดย co-owner ทำได้ |
 | D11 | ตรวจหลักฐานการ review ตามสถานะ ไม่บังคับ adminNote ผู้ตรวจเดิมอาจถูกลบแล้ว |
 | D12 | แยกประวัติ archive ออกจากรายการสร้างหลัง deletedAt ตรวจเจ้าของ สมาชิก flag และโปรแกรมที่หายหรือปิด โปรแกรมเป็น nullable ให้ตรวจบริบทก่อน |
-| D13 | lease หมดหรือไม่ครบ recovery งาน failed ตามชนิด response และ resource ของ completed รวม legacy ไม่เปิดเผย payload หรือ replay |
-| D14 | ตัวอย่าง ABS, DMR, SIP ตามปี พ.ศ. กรุงเทพฯ next คือ currentNumber ก่อนการออกครั้งถัดไป ระบบเพิ่มแล้วใช้ค่าลบหนึ่ง ปีต่ำกว่า 2500 หรือเกินปีนี้ให้ทบทวน ช่องว่างและ counter ไม่พิสูจน์เลขซ้ำหรือเลขที่ออกจริง |
+| D13 | ตรวจ lease งานค้าง งาน failed ตามชนิด และเงื่อนไข replay ของ completed รวมถึงหลักฐาน resource โดยตรวจโครงสร้างใน MySQL ไม่ดึง response body และไม่ replay |
+| D14 | metrics.counters เก็บ ABS, DMR, SIP ตาม id ไม่ขึ้นกับ sample-limit ปี พ.ศ. เทียบกรุงเทพฯ currentNumber คือค่าที่เก็บ ระบบเพิ่มหนึ่งก่อนออกเลขแล้วหักหนึ่งโดยให้ขั้นต่ำ 1 ดังนั้น next ปกติเท่าค่าที่เก็บ หากเพิ่มเกิน INT จะเป็น null ตัวอย่างสงวนไว้สำหรับความผิดปกติ เช่น ชนิดที่ไม่รู้จัก ปีต่ำกว่า 2500 หรือเกินปีนี้ เก็บได้ 512 รายการที่รองรับ เกินแล้ว truncated เป็น true และ INCOMPLETE แต่ rows ยังนับทุกแถวที่อ่านได้ ช่องว่างไม่พิสูจน์เลขซ้ำ |
 | D15 | ตรวจ resource ผู้รับ audience dedupe และผล review เทียบสถานะปัจจุบัน ความสัมพันธ์ SetNull หรือผู้รับถูกลบอาจเป็นประวัติปกติ |
 | D16 | ค่า status, role, ประเภทรายงานและ event นอกชุดที่รองรับ รวมข้อความไทย เทียบตรงตัวโดยไม่แก้ข้อมูล |
 | D17 | เวอร์ชัน isolation timezone ประวัติ migration ที่สำเร็จ ขาด เกิน ล้มเหลว ค้าง และ rollback รวมผลการอ่าน projection จริง ชื่อที่ตรงไม่ยืนยัน schema หรือ checksum ทั้งหมด |
+
+## วิธีอ่านผลที่ต้องตรวจสอบร่วมกัน
+
+### ความพร้อมของ storage และขอบเขตการตรวจ
+
+ตรวจ `documents`, `attachments` และ `reports` แยกกันใน D06 ดูยอดอ้างอิงทั้งหมดและ active (expected, expectedActive) เทียบกับยอดที่พบ (matched, matchedActive) และ failures
+
+- `confirmedMissing` หรือยอดรวม `missing` หมายถึง ENOENT ณ เวลาตรวจ เมื่อพบไฟล์ active อื่นในโฟลเดอร์เดียวกัน ยืนยัน device/inode เดิม และไม่มีข้อผิดพลาดในการตรวจไฟล์ เป็นเพียงเกณฑ์เพิ่มความเชื่อมั่น ไม่พิสูจน์ว่า mount ถูกชุดหรือไฟล์สูญหายถาวร
+- `unconfirmedMissing` คือ ENOENT ที่หลักฐานยังไม่พอ ไฟล์ deleted หรือไฟล์ในอีกโฟลเดอร์ใช้ยืนยันแทนไม่ได้ หากโฟลเดอร์เปิดไม่ได้ตั้งแต่ต้น ให้ดูจำนวนที่คาดไว้กับ failures เพราะยังไม่ได้ตรวจทีละไฟล์ โฟลเดอร์ว่างที่ไม่มี active อ้างถึงไม่ทำให้การตรวจล้มเหลวเอง
+- หากพบ UNVERIFIED ให้ตรวจ `findmnt -T storage/reports` หรือโฟลเดอร์ที่มีปัญหา ตรวจ volume ID กับแผน mount, symlink, สิทธิ์อ่าน และเวลาเปลี่ยน release แล้วรันซ้ำ ตรวจ D07 แยกด้วย เพราะการเดิน directory อาจล้มเหลวหลังอ่าน metadata ได้ ห้ามลบไฟล์จากผล orphan เพียงอย่างเดียว
+- D08 แสดง `maxTrackedPaths`, `trackedPaths`, `capacityExceeded`, `duplicateDetectionComplete` และ `referenceCoverageComplete` เมื่อเกินเพดานหรืออ่านชุดอ้างอิงไม่ครบ ห้ามสรุปว่าไม่มีข้อมูลซ้ำและจะไม่จัดกลุ่ม orphan จากชุดนั้น ยอดซ้ำที่ยืนยันแล้วเป็นเพียงส่วนที่พบ แม้ quick ก็อาจคืน 2 ได้โดยไม่แตะ storage
+- D09 แยก `logicalQuotaComplete` สำหรับการอ่านยอดบัญชีจากฐานข้อมูล กับ `physicalBytesComplete` สำหรับยอดตาม path ที่พบใน deep (null เมื่อ quick) หากข้อมูลกายภาพไม่ครบ จะไม่แสดงยอดกายภาพเป็นยอดสุดท้าย หากอ่านโควตาไม่ครบให้ดู partialTotals เท่านั้น
+
+### โควตาและการคืนยอด
+
+ยอด logical รวม activeLogicalBytes กับ deletingLogicalBytes ตามผู้ฝากต่างจากพื้นที่จริงได้เมื่อ path ซ้ำ ไฟล์หาย หรือ metadata เดิมเป็นศูนย์ ค่า ambiguous ไม่ยืนยันว่าไฟล์ว่าง ห้าม reset โควตาจากผลต่างเพียงอย่างเดียว
+
+- belowMetadata และ aboveMetadata เปรียบเทียบยอดบันทึกกับ logical ต่อบัญชี ยอด 100 เทียบ active 100 และ deleting 10 มีผลต่างแต่ยังรองรับการคืน 10
+- แทนที่ releaseRisk เดิมด้วย `individualReleaseRisk` เมื่อยอดคืนสูงสุดต่อไฟล์ (รวมแนบครั้งเดียว) เกินยอดบันทึก และ `aggregateReleaseRisk` เมื่อยอดคืนบวกทั้งหมดเกินยอดบันทึก เช่น 60 สองไฟล์กับยอด 100 เสี่ยงเฉพาะกรณีรวม ตัวอย่างแสดง largestRelease และ outstanding รายบัญชี ส่วน largestReleaseBytes เป็นค่าสูงสุดทั้งระบบ และ outstandingReleaseBytes เป็นยอดรวม
+- การคำนวณใช้ LATERAL บน MySQL 8.0.14 ขึ้นไป อ่านไฟล์ตาม userId และแนบตาม userFileId บัญชีใหญ่ยังมีต้นทุนสูงแม้ลด batch ส่วนการตรวจ JSON ต้องอ่านโครงสร้างในฐานข้อมูลตามขนาดจริง
+
+### การประเมิน replay
+
+รายการ completed ที่ขาด request hash จะชน payload mismatch ภายใต้กติกาปัจจุบัน แม้เป็นประวัติเก่าที่ถูกต้องในขณะนั้น knownNonReplayable รวมกรณีนี้และกรณีขาด response status, body ไม่ใช่ object หรือพบ key storagePath/filePath ใน object หรือ array ซ้อนกันแม้ค่าเป็น null ส่วน recovery ระบุเงื่อนไขที่ต้องตรวจสอบการกู้คืน structurallyEligible หมายถึงโครงสร้างผ่านเท่านั้น ยังไม่ได้เทียบ hash กับคำขอจริงและ resource อาจหายได้ ดู replayUnknown เมื่อไม่รู้จักชนิดเอกสาร ห้ามลบ idempotency เก่าอัตโนมัติ
+
+D09 และ D13 นับ findingCount ต่อบัญชีและต่อรายการตามลำดับ เหตุใน metrics อาจซ้อนกันได้ samples ว่างไม่ได้ยืนยันว่าไม่มีเหตุ ห้ามปรับ counter อัตโนมัติ และห้ามใช้ผล INCOMPLETE สั่ง repair หรือ backfill
 
 ## ข้อจำกัดและการติดตาม
 
