@@ -100,6 +100,19 @@ async function main(): Promise<void> {
             schema,
             "--exit-code",
         );
+        // Verify exit 0 on the migrated baseline before test files create application rows.
+        const reader = new URL(testDatabase(env));
+        reader.username = "diagnostic_reader";
+        reader.password = readerPassword;
+        execFileSync(
+            process.execPath,
+            [
+                "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
+                "scripts/diagnostics/data-integrity-check.mjs",
+                "--sample-limit=0",
+            ],
+            { env: { ...env, DIAGNOSTICS_DATABASE_URL: reader.href } },
+        );
         run(
             "node_modules/vitest/vitest.mjs",
             "run",
