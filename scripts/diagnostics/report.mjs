@@ -59,6 +59,12 @@ export function createChecks({ mode, sampleLimit }) {
                         this.samples.length = Math.min(sampleLimit, this.samples.length);
                     } else if (this.samples.length < sampleLimit) this.samples.push(data);
                 },
+                // D09 and D13 report affected records once while retaining overlapping reasons.
+                affected(reasons, data, level) {
+                    if (!reasons.length) return;
+                    for (const reason of reasons.slice(1)) this.count(reason);
+                    this.issue(reasons[0], { ...data, reasons }, level, level === "HIGH");
+                },
                 issue(reason, data = {}, level = "MEDIUM", priority = false) {
                     this.count(reason);
                     this.findingCount++;

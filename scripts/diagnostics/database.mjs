@@ -23,8 +23,14 @@ const states = ["processing", "completed", "failed", "recovery_required"];
 const safe = (set, value) => (Object.values(set).includes(value) ? value : "unknown");
 const expired = sql`t.deleted_at IS NOT NULL AND t.purge_after<=NOW(6)`;
 
-/** @param {(statement: import("@prisma/client").Prisma.Sql) => Promise<Record<string, unknown>[]>} read */
-export async function inspectDatabase(read, c, options, signal) {
+/**
+ * @param {(statement: import("@prisma/client").Prisma.Sql) => Promise<Record<string, unknown>[]>} read
+ * @param {ReturnType<typeof import("./report.mjs").createChecks>} c
+ * @param {ReturnType<typeof import("./data-integrity-check.mjs").parse>} options
+ * @param {AbortSignal} signal
+ * @param {number} [pathCapacity] Internal test override for storage coverage.
+ */
+export async function inspectDatabase(read, c, options, signal, pathCapacity) {
     const {
         D01: base,
         D02: users,
@@ -42,20 +48,22 @@ export async function inspectDatabase(read, c, options, signal) {
         D16: domain,
         D17: health,
     } = c;
-    const disk = await storageChecks(c, options, signal);
+    const disk = await storageChecks(c, options, signal, pathCapacity);
     async function run(name, checks, task) {
         signal.throwIfAborted();
         try {
             await task();
             health.count("available." + name);
+            return true;
         } catch {
             for (const check of checks) check.partial(name + " read incomplete");
             health.partial(name + " query or schema unavailable");
+            return false;
         }
     }
     // Each projection has one row per t.id. No offset scans or application transactions.
     async function scan(name, checks, projection, visit, afterPage) {
-        await run(name, checks, async () => {
+        return run(name, checks, async () => {
             let cursor = null;
             while (true) {
                 signal.throwIfAborted();
@@ -219,11 +227,12 @@ FROM Project t LEFT JOIN User u ON u.id=t.userId LEFT JOIN Program p ON p.id=t.p
     await scan(
         "fileLifecycle",
         [cross, retry, projects, domain],
-        sql`t.userId,t.projectId,t.downloadStatus,t.deletion_status AS state,t.deletion_attempts AS attempts,
+        sql`EXISTS(SELECT 1 FROM ProjectReport pr WHERE pr.fileId=t.id) AS linkedReport,
+t.userId,t.projectId,t.downloadStatus,t.deletion_status AS state,t.deletion_attempts AS attempts,
 t.deletion_next_attempt_at IS NOT NULL AS scheduled,t.deletion_next_attempt_at<=NOW(6) AS ready,t.deletion_last_error IS NOT NULL AS failed,
 (t.updated_at IS NULL OR t.updated_at<=NOW(6)-INTERVAL 5 MINUTE) AS stale,
 p.userId AS owner,p.deleted_at IS NOT NULL AS archived,t.created_at>p.deleted_at AS late,
-u.status AS uploader,u.deleted_at IS NOT NULL AND u.purge_after<=NOW(6) AS due
+u.status AS uploader,IF(u.deleted_at IS NULL,NULL,u.purge_after<=NOW(6)) AS due
 FROM UserFile t LEFT JOIN Project p ON p.id=t.projectId LEFT JOIN User u ON u.id=t.userId`,
         (r) => {
             const sample = {
@@ -239,12 +248,29 @@ FROM UserFile t LEFT JOIN Project p ON p.id=t.projectId LEFT JOIN User u ON u.id
             if (r.uploader === "deleted" && r.owner !== null && r.owner !== r.userId) {
                 cross.count(state);
                 cross.count(r.archived ? "archived" : "live");
-                cross.issue(
-                    r.due ? "eligible" : "pendingPurge",
-                    { ...sample, state },
-                    "HIGH",
-                    Boolean(r.due && state !== "deleted"),
+                cross.count(
+                    r.due === null ? "unknownSchedule" : r.due ? "eligible" : "pendingPurge",
                 );
+                const evidence = {
+                    ...sample,
+                    state,
+                    eligible: r.due === null ? null : Boolean(r.due),
+                    linkedReport: Boolean(r.linkedReport),
+                };
+                if (state === "deleted") {
+                    if (r.linkedReport) cross.issue("reportCascade", evidence, "HIGH", true);
+                    else cross.count("historicalMetadata");
+                } else if (state === "deleting")
+                    cross.issue("deletionInProgress", evidence, "HIGH", true);
+                else if (state === "active" && r.due)
+                    cross.issue("immediatePurge", evidence, "HIGH", true);
+                else
+                    cross.issue(
+                        state === "active" && r.due !== null
+                            ? "futurePurge"
+                            : "unknownDeletionRisk",
+                        evidence,
+                    );
             }
             if (r.archived && state === "active") projects.count("archivedActiveFiles");
             if (r.late) projects.issue("fileAfterArchive", sample, "HIGH");
@@ -267,9 +293,9 @@ FROM UserFile t LEFT JOIN Project p ON p.id=t.projectId LEFT JOIN User u ON u.id
         },
     );
 
-    await scan(
+    const primaryComplete = await scan(
         "primaryMetadata",
-        [meta, quota, ...(options.mode === "deep" ? [c.D06, c.D07] : [])],
+        [meta, ...(options.mode === "deep" ? [c.D06, c.D07] : [])],
         sql`t.userId,t.storagePath AS path,t.deletion_status AS state,CAST(t.file_size AS CHAR) AS bytes,EXISTS(SELECT 1 FROM AttachmentFile a WHERE a.userFileId=t.id) AS attached FROM UserFile t`,
         (r) => {
             if (r.state === "active" && BigInt(r.bytes) === 0n) {
@@ -279,9 +305,9 @@ FROM UserFile t LEFT JOIN Project p ON p.id=t.projectId LEFT JOIN User u ON u.id
         },
         disk.page,
     );
-    await scan(
+    const attachmentComplete = await scan(
         "attachmentMetadata",
-        [meta, quota, ...(options.mode === "deep" ? [c.D06, c.D07] : [])],
+        [meta, ...(options.mode === "deep" ? [c.D06, c.D07] : [])],
         sql`f.userId,t.filePath AS path,t.fileSize AS bytes,t.userFileId AS parent,1 AS attachment,f.deletion_status AS state FROM AttachmentFile t LEFT JOIN UserFile f ON f.id=t.userFileId`,
         (r) => {
             if (!r.state) meta.issue("missingParent", { attachmentId: r.id });
@@ -289,38 +315,95 @@ FROM UserFile t LEFT JOIN Project p ON p.id=t.projectId LEFT JOIN User u ON u.id
         },
         disk.page,
     );
-    await disk.finish();
+    await disk.finish(primaryComplete && attachmentComplete);
 
-    // Separate indexed sums prevent multiplying the primary size by the attachment count.
-    quota.metrics.recordedBytes = 0n;
-    quota.metrics.logicalBytes = 0n;
-    await scan(
+    // One indexed attachment aggregate per primary, then one aggregate per uploader.
+    // DECIMAL also avoids unsigned subtraction/overflow with invalid legacy sizes.
+    const totals = {
+        recordedBytes: 0n,
+        activeLogicalBytes: 0n,
+        deletingLogicalBytes: 0n,
+        logicalBytes: 0n,
+        largestReleaseBytes: 0n,
+        outstandingReleaseBytes: 0n,
+    };
+    quota.metrics.logicalQuotaComplete = false;
+    quota.metrics.logicalQuotaComplete = await scan(
         "quota",
         [quota],
-        sql`CAST(t.storage_used_bytes AS CHAR) AS recorded,
-CAST((SELECT COALESCE(SUM(f.file_size),0) FROM UserFile f WHERE f.userId=t.id AND BINARY f.deletion_status IN ('active','deleting')) AS CHAR) AS primaryBytes,
-CAST((SELECT COALESCE(SUM(a.fileSize),0) FROM UserFile f JOIN AttachmentFile a ON a.userFileId=f.id WHERE f.userId=t.id AND BINARY f.deletion_status IN ('active','deleting')) AS CHAR) AS attachmentBytes,
-EXISTS(SELECT 1 FROM UserFile f WHERE f.userId=t.id AND (BINARY f.deletion_status NOT IN ('active','deleting','deleted') OR (f.deletion_status<>'deleted' AND (f.file_size=0 OR EXISTS(SELECT 1 FROM AttachmentFile a WHERE a.userFileId=f.id AND a.fileSize<=0))))) AS uncertain,
-EXISTS(SELECT 1 FROM UserFile f WHERE f.userId=t.id AND f.deletion_status='deleting') AS releasing FROM User t`,
+        sql`
+CAST(t.storage_used_bytes AS CHAR) AS recorded,
+CAST(COALESCE(q.activeBytes,0) AS CHAR) AS activeBytes,
+CAST(COALESCE(q.deletingBytes,0) AS CHAR) AS deletingBytes,
+CAST(COALESCE(q.largestRelease,0) AS CHAR) AS largestRelease,
+CAST(COALESCE(q.outstanding,0) AS CHAR) AS outstanding,q.uncertain,q.missingMetadata
+FROM User t
+JOIN LATERAL (
+ SELECT SUM(IF(BINARY f.deletion_status='active',a.bytes,0)) AS activeBytes,
+ SUM(IF(BINARY f.deletion_status='deleting',a.bytes,0)) AS deletingBytes,
+ MAX(IF(BINARY f.deletion_status='deleting',GREATEST(a.bytes,0),0)) AS largestRelease,
+ SUM(IF(BINARY f.deletion_status='deleting',GREATEST(a.bytes,0),0)) AS outstanding,
+ MAX(f.file_size=0 OR a.invalidSize OR BINARY f.deletion_status NOT IN ('active','deleting')) AS uncertain,
+ MAX(f.file_size IS NULL OR f.deletion_status IS NULL OR a.missingSize) AS missingMetadata
+ FROM UserFile f
+ JOIN LATERAL (
+ SELECT CAST(f.file_size AS DECIMAL(40,0))+COALESCE(SUM(x.fileSize),0) AS bytes,
+ COALESCE(MIN(x.fileSize),1)<=0 AS invalidSize, COUNT(x.fileSize)<>COUNT(*) AS missingSize
+ FROM AttachmentFile x WHERE x.userFileId=f.id
+ ) a ON TRUE
+ WHERE f.userId=t.id AND NOT (BINARY f.deletion_status <=> 'deleted')
+) q ON TRUE`,
         (r) => {
+            if (r.missingMetadata || r.recorded === null) {
+                quota.issue("missingMetadata", { userId: r.id });
+                quota.partial("missing quota metadata");
+                return;
+            }
             const recorded = BigInt(r.recorded);
-            const logical = BigInt(r.primaryBytes) + BigInt(r.attachmentBytes);
-            quota.metrics.recordedBytes += recorded;
-            quota.metrics.logicalBytes += logical;
+            const active = BigInt(r.activeBytes);
+            const deleting = BigInt(r.deletingBytes);
+            const logical = active + deleting;
+            const largestRelease = BigInt(r.largestRelease);
+            const outstanding = BigInt(r.outstanding);
+            totals.recordedBytes += recorded;
+            totals.activeLogicalBytes += active;
+            totals.deletingLogicalBytes += deleting;
+            totals.logicalBytes += logical;
+            totals.outstandingReleaseBytes += outstanding;
+            if (largestRelease > totals.largestReleaseBytes)
+                totals.largestReleaseBytes = largestRelease;
             const sample = {
                 userId: r.id,
                 recorded,
                 logical,
+                active,
+                deleting,
+                largestRelease,
+                outstanding,
                 legacyOrInvalid: Boolean(r.uncertain),
             };
-            if (r.uncertain) quota.issue("ambiguous", sample, "LOW");
+            const reasons = [];
+            if (r.uncertain) reasons.push("ambiguous");
             if (recorded !== logical)
-                quota.issue(recorded < logical ? "belowMetadata" : "aboveMetadata", sample);
-            if (r.releasing && recorded < logical) quota.issue("releaseRisk", sample, "HIGH", true);
-            if (recorded > STORAGE_QUOTA.MAX_BYTES) quota.issue("overLimit", sample);
+                reasons.push(recorded < logical ? "belowMetadata" : "aboveMetadata");
+            if (largestRelease > recorded) reasons.push("individualReleaseRisk");
+            if (outstanding > recorded) reasons.push("aggregateReleaseRisk");
+            if (recorded > STORAGE_QUOTA.MAX_BYTES) reasons.push("overLimit");
             if (logical > STORAGE_QUOTA.MAX_BYTES) quota.count("logicalOverLimit");
+            quota.affected(
+                reasons,
+                sample,
+                largestRelease > recorded
+                    ? "HIGH"
+                    : reasons.every((reason) => reason === "ambiguous")
+                      ? "LOW"
+                      : "MEDIUM",
+            );
         },
     );
+    if (quota.metrics.missingMetadata) quota.metrics.logicalQuotaComplete = false;
+    if (quota.metrics.logicalQuotaComplete) Object.assign(quota.metrics, totals);
+    else quota.metrics.partialTotals = totals;
 
     await scan(
         "reportFiles",
@@ -389,33 +472,53 @@ FROM ProjectReport t LEFT JOIN Project p ON p.id=t.projectId LEFT JOIN UserFile 
         [keys, domain],
         sql`t.status,t.document_type AS kind,t.request_hash IS NULL AS legacy,
 t.lease_token IS NULL OR t.lease_expires_at IS NULL OR t.heartbeat_at IS NULL AS incompleteLease,t.lease_expires_at<=NOW(6) AS expired,
-t.response_status IS NULL OR COALESCE(JSON_TYPE(t.response_body),'NULL')<>'OBJECT' OR t.completed_at IS NULL AS badResponse,
+t.response_status IS NULL AS missingStatus, t.completed_at IS NULL AS missingCompletion,
+COALESCE(JSON_TYPE(t.response_body),'NULL')<>'OBJECT' AS invalidBody,
+JSON_CONTAINS_PATH(t.response_body,'one','$**.storagePath','$**.filePath') AS unsafeBody,
 t.resource_type AS resource,t.resource_id IS NOT NULL AS hasId,t.result_reference IS NOT NULL AS hasResult,
 f.id AS fileId,p.id AS reportId FROM document_idempotency t LEFT JOIN UserFile f ON t.resource_type='user_file' AND t.resource_id=f.id LEFT JOIN ProjectReport p ON t.resource_type='project_report' AND t.resource_id=p.id`,
         (r) => {
-            const sample = { recordId: r.id };
             const kind = safe(documents, r.kind);
+            const reasons = [];
             if (status("idempotency", states, r.status, r.id) === "unknown")
-                keys.issue("unknownState", sample);
-            if (r.legacy) keys.count("legacyHashAbsent");
-            if (r.status === "processing") {
-                if (r.expired) keys.issue("expired", sample);
-                if (r.incompleteLease) keys.issue("missingLease", sample);
+                reasons.push("unknownState");
+            if (r.legacy) {
+                keys.count("legacyHashAbsent");
+                if (r.status !== "processing") reasons.push("hashMismatchExpected");
             }
-            if (r.status === "failed") keys.issue("failed." + kind, sample, "LOW");
+            if (r.status === "processing") {
+                keys.count("processing");
+                if (r.expired) reasons.push("expired");
+                if (r.incompleteLease) reasons.push("missingLease");
+            }
+            if (r.status === "failed") reasons.push("failed." + kind);
             if (r.status === "completed") {
-                if (r.badResponse) keys.issue("missingResponse", sample);
-                if (!r.hasId || !r.resource)
-                    keys.issue("legacyOrIncompleteResource", sample, "LOW");
+                if (r.missingStatus || r.invalidBody || r.missingCompletion)
+                    reasons.push("missingResponse");
+                if (r.invalidBody) reasons.push("invalidResponseBody");
+                if (r.unsafeBody) reasons.push("unsafeResponse");
+                const blocked = r.invalidBody || r.missingStatus || r.unsafeBody;
+                if (blocked && !r.legacy) reasons.push("recovery");
+                if (r.legacy || blocked) keys.count("knownNonReplayable");
+                else if (kind === "unknown") {
+                    keys.count("replayUnknown");
+                    reasons.push("unsupportedDocumentType");
+                } else keys.count("structurallyEligible");
+                if (!r.hasId || !r.resource) reasons.push("legacyOrIncompleteResource");
                 if (
                     r.resource &&
                     r.resource !== (kind === "project_report" ? "project_report" : "user_file")
                 )
-                    keys.issue("unexpectedResourceType", sample);
+                    reasons.push("unexpectedResourceType");
                 if (r.hasId && r.resource && !r.fileId && !r.reportId)
-                    keys.issue("unresolvedResource", sample);
+                    reasons.push("unresolvedResource");
             } else if (r.status === "recovery_required" || r.resource || r.hasId || r.hasResult)
-                keys.issue("recovery", sample, "HIGH");
+                reasons.push("recovery");
+            const high = reasons.includes("recovery") || reasons.includes("unsafeResponse");
+            const low = reasons.every(
+                (reason) => reason.startsWith("failed.") || reason === "legacyOrIncompleteResource",
+            );
+            keys.affected(reasons, { recordId: r.id }, high ? "HIGH" : low ? "LOW" : "MEDIUM");
         },
     );
     const year =
@@ -424,24 +527,47 @@ f.id AS fileId,p.id AS reportId FROM document_idempotency t LEFT JOIN UserFile f
                 new Date(),
             ),
         ) + 543;
-    counters.metrics.bangkokYear = year;
+    Object.assign(counters.metrics, {
+        bangkokYear: year,
+        rows: 0,
+        counters: [],
+        capacity: 512,
+        truncated: false,
+    });
     await scan(
         "counters",
         [counters],
         sql`t.contractType,t.buddhistYear,t.currentNumber,EXISTS(SELECT 1 FROM ContractCounter x WHERE x.contractType=t.contractType AND x.buddhistYear=t.buddhistYear AND x.id<>t.id) AS duplicated FROM ContractCounter t`,
         (r) => {
             const type = safe(["ABS", "DMR", "SIP"], r.contractType);
-            const sample = { counterId: r.id, type, year: r.buddhistYear, next: r.currentNumber };
+            // Allocation increments a signed INT then issues max(updated - 1, 1).
+            if (![r.id, r.buddhistYear, r.currentNumber].every(Number.isSafeInteger)) throw Error();
+            const exhausted = r.currentNumber === 2147483647;
+            const sample = {
+                counterId: r.id,
+                type,
+                year: r.buddhistYear,
+                currentNumber: r.currentNumber,
+                next: exhausted || type === "unknown" ? null : Math.max(r.currentNumber, 1),
+            };
+            if (type !== "unknown") {
+                if (counters.metrics.counters.length < counters.metrics.capacity)
+                    counters.metrics.counters.push(sample);
+                else {
+                    counters.metrics.truncated = true;
+                    counters.partial("counter baseline capacity exceeded");
+                }
+            }
             counters.count("rows");
             if (
                 type === "unknown" ||
                 r.buddhistYear < 2500 ||
                 r.buddhistYear > year ||
                 r.currentNumber <= 0 ||
+                exhausted ||
                 r.duplicated
             )
                 counters.issue("unexpectedCounter", sample, "MEDIUM", true);
-            else counters.sample(sample);
         },
     );
 
