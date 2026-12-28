@@ -61,6 +61,26 @@ describe("user purge route", () => {
         });
     });
 
+    it("shows a partial failure without failing the committed batch", async () => {
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        const result = { scanned: 2, purged: 1, blockedBySharedProjects: 0, failed: 1 };
+        mocks.purgeDeletedUsers.mockResolvedValue(result);
+
+        const response = await POST(buildRequest("test-secret"));
+
+        expect(response.status).toBe(200);
+        await expect(response.json()).resolves.toEqual({
+            success: true,
+            partialFailure: true,
+            ...result,
+        });
+        expect(errorSpy).toHaveBeenCalledWith("USER_PURGE_PARTIAL_FAILURE", {
+            source: "internal_api",
+            ...result,
+        });
+        errorSpy.mockRestore();
+    });
+
     it("returns a generic failure when the purge job cannot start", async () => {
         mocks.purgeDeletedUsers.mockRejectedValue(new Error("DB_DOWN"));
 

@@ -96,6 +96,8 @@ workerSelectable นับแถวที่เข้าเงื่อนไข
 - แทนที่ releaseRisk เดิมด้วย `individualReleaseRisk` เมื่อยอดคืนสูงสุดต่อไฟล์ (รวมแนบครั้งเดียว) เกินยอดบันทึก และ `aggregateReleaseRisk` เมื่อยอดคืนบวกทั้งหมดเกินยอดบันทึก เช่น 60 สองไฟล์กับยอด 100 เสี่ยงเฉพาะกรณีรวม ตัวอย่างแสดง largestRelease และ outstanding รายบัญชี ส่วน largestReleaseBytes เป็นค่าสูงสุดทั้งระบบ และ outstandingReleaseBytes เป็นยอดรวม
 - การคำนวณใช้ LATERAL บน MySQL 8.0.14 ขึ้นไป อ่านไฟล์ตาม userId และแนบตาม userFileId บัญชีใหญ่ยังมีต้นทุนสูงแม้ลด batch ส่วนการตรวจ JSON ต้องอ่านโครงสร้างในฐานข้อมูลตามขนาดจริง
 
+ผลจำแนกรายบัญชีใน accountClassifications และ accountAssessments ของ D09 อธิบายไว้ใน [ความถูกต้องของโควตาและการ purge](storage-quota-and-user-purge-integrity.md) ค่าส่วนต่างที่แสดงไม่ใช่ยอดที่อนุมัติให้แก้
+
 ### การประเมิน replay
 
 รายการ completed ที่ขาด request hash จะชน payload mismatch ภายใต้กติกาปัจจุบัน แม้เป็นประวัติเก่าที่ถูกต้องในขณะนั้น malformedRequestHash คือ hash ที่มีค่าแต่ไม่ใช่เลขฐานสิบหกตัวพิมพ์เล็ก 64 ตัว ซึ่งชน payload mismatch เสมอและแยกจาก legacyHashAbsent knownNonReplayable รวมทั้งสองกรณีนี้และกรณีขาด response status, body ไม่ใช่ object หรือพบ key storagePath/filePath ใน object หรือ array ซ้อนกันแม้ค่าเป็น null ส่วน recovery ระบุเงื่อนไขที่ต้องตรวจสอบการกู้คืน structurallyEligible หมายถึงโครงสร้างผ่านเท่านั้น ยังไม่ได้เทียบ hash กับคำขอจริงและ resource อาจหายได้ ดู replayUnknown เมื่อไม่รู้จักชนิดเอกสาร ห้ามลบ idempotency เก่าอัตโนมัติ

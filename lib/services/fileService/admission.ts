@@ -4,7 +4,8 @@ import { prisma } from "@/lib/server/db";
 import { FILE_DELETION_STATUS as State, USER_LIFECYCLE_STATUS as User } from "@/lib/shared/constants";
 import { invalidateDashboardStats } from "../dashboardStatsCache";
 import { lockFileAccess } from "../filePersistence";
-import { buildNoSharedProjectDataWhere } from "../userService/purgeBlockers";
+import { releaseStorageQuota } from "../storageQuotaService";
+import { assertPurgeDue, buildNoSharedProjectDataWhere } from "../userService/purgeBlockers";
 import { assertExclusivePaths, canonicalPath, inspectPath } from "./deletionStorage";
 
 const select = {
@@ -17,8 +18,8 @@ const select = {
 type Candidate = Prisma.UserFileGetPayload<{ select: typeof select }>;
 
 function charge(file: Candidate): bigint {
+    if (file.attachmentFiles.length > 100) throw new DeletionBlocked("ATTACHMENT_LIMIT");
     if (typeof file.fileSize !== "bigint" || file.fileSize < BigInt(0) ||
-        file.attachmentFiles.length > 100 ||
         (file.fileSize === BigInt(0) && file.attachmentFiles.length)) {
         throw new DeletionBlocked("AMBIGUOUS_FILE_SIZE");
     }
@@ -117,7 +118,13 @@ export async function markUserFilesDeleting(userId: number, now: Date): Promise<
                 purgeAfter: { lte: now }, ...buildNoSharedProjectDataWhere(userId) },
             select: { deletedAt: true, purgeAfter: true },
         });
-        if (!eligible?.deletedAt || !eligible.purgeAfter || !(eligible.deletedAt <= eligible.purgeAfter)) throw new DeletionBlocked("PURGE_RELATIONSHIP_OR_STATE");
+        if (!eligible) {
+            await assertPurgeDue(tx, userId, now);
+            throw new DeletionBlocked("PURGE_RELATIONSHIP_OR_STATE");
+        }
+        if (!eligible.deletedAt || !eligible.purgeAfter || !(eligible.deletedAt <= eligible.purgeAfter)) {
+            throw new DeletionBlocked("PURGE_LIFECYCLE_INVALID");
+        }
         const files = await tx.userFile.findMany({
             where: { userId, deletionStatus: { not: State.DELETED } },
             orderBy: { id: "asc" }, take: 501, select,
@@ -199,13 +206,8 @@ export async function markFileDeleted(id: number, userId: number, clock?: Deleti
             data: { deletionStatus: State.DELETED, deletionNextAttemptAt: null, deletionLastError: null },
         });
         if (result.count !== 1) throw new DeletionBlocked("FINAL_STATE_CHANGED");
-        if (reservedBytes > BigInt(0)) {
-            const released = await tx.user.updateMany({
-                where: { id: userId, storageUsedBytes: { gte: reservedBytes } },
-                data: { storageUsedBytes: { decrement: reservedBytes } },
-            });
-            if (released.count !== 1) throw new DeletionBlocked("STORAGE_QUOTA_RELEASE_FAILED");
-        }
+        // A genuinely empty file never reserved anything, so there is nothing to release.
+        if (reservedBytes > BigInt(0)) await releaseStorageQuota(userId, reservedBytes, tx);
         return true;
     });
     if (deleted) await invalidateDashboardStats([userId]).catch(() => console.error("FILE_CACHE_FAILED", { userId }));

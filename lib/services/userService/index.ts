@@ -22,12 +22,8 @@ export {
     deleteUserWithAudit,
 } from "./mutations";
 
-export {
-    purgeDeletedUsers,
-    type UserPurgeOptions,
-    type UserPurgeResult,
-    type UserPurgeOutcome,
-} from "./purge";
+export { purgeDeletedUsers, type UserPurgeOptions } from "./purge";
+export type { UserPurgeOutcome, UserPurgeResult } from "./purgeOutcomes";
 
 export {
     findUserPurgeBlockers,

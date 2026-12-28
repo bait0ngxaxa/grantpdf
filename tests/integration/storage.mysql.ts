@@ -6,9 +6,9 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, lstat, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { prisma } from "@/lib/server/db";
-import { REPORT_STATUS, REPORT_TYPES } from "@/lib/shared/constants";
+import { REPORT_STATUS, REPORT_TYPES, STORAGE_QUOTA } from "@/lib/shared/constants";
 import { markFileDeleted, markFileDeleting, markUserFilesDeleting } from "@/lib/services/fileService/admission";
 import { reconcileDeletingFiles } from "@/lib/services/fileService/reconciliation";
 import { removeStoredFilePaths } from "@/lib/services/fileService/deletionStorage";
@@ -17,6 +17,7 @@ import { createUserFileRecord } from "@/lib/document/projectService";
 import { createProjectReportWithFile } from "@/lib/services/projectReportService/mutations";
 import { lockFileAccess } from "@/lib/services/filePersistence";
 import { publishFile } from "@/lib/server/storage/publish";
+import { removeDeletedAccounts } from "./support";
 import { testDatabase } from "./target";
 
 testDatabase(process.env);
@@ -28,6 +29,7 @@ vi.mock("@/lib/server/storage", () => ({
         resolve(root, raw.replaceAll("\\", "/").replace(/^storage\//, "")),
 }));
 const ids: number[] = [];
+beforeAll(removeDeletedAccounts);
 afterEach(async () => {
     await prisma.notificationEvent.deleteMany({ where: { actorUserId: { in: ids } } });
     await prisma.user.deleteMany({ where: { id: { in: ids.splice(0) } } });
@@ -508,4 +510,85 @@ it.each(["lock", "earlier candidate", "after unlink"])("recovers concurrent soft
     await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
     expect((await purgeDeletedUsers({ now: deadline })).purged).toBe(1);
     expect(await prisma.user.findUnique({ where: { id: userId } })).toBeNull();
+});
+
+// H10: the account also holds a legitimate 100 byte reservation where noted.
+it.each([
+    ["a newer reservation", 100, 100, "AMBIGUOUS_FILE_SIZE"],
+    ["too little recorded", 30, 0, "AMBIGUOUS_FILE_SIZE"],
+    ["totals that happen to match", 70, 0, "AMBIGUOUS_FILE_SIZE"],
+])("never releases a legacy attachment charge with %s", async (_name, recorded, newer, reason) => {
+    const userId = await user(recorded);
+    const legacy = await file(userId, null, 0, await content(8));
+    const attachment = await content(70);
+    await attach(legacy.id, attachment, 70);
+    if (newer) await file(userId, null, newer, await content(newer));
+    await expect(markFileDeleting(legacy.id, userId)).rejects.toThrow(reason);
+    await expire(userId);
+    expect(await purgeDeletedUsers({ now })).toMatchObject({ blockedByQuota: 1, blockedBySharedProjects: 0 });
+    expect(await balance(userId)).toBe(BigInt(recorded));
+    expect(await prisma.userFile.count({ where: { userId, deletionStatus: { not: "active" } } })).toBe(0);
+    expect(await readFile(join(root, legacy.storagePath))).toHaveLength(8);
+    expect(await readFile(join(root, attachment))).toHaveLength(70);
+});
+
+it.each([
+    ["recorded below metadata", 5, 6, 6, "UNSAFE_QUOTA_RELEASE", "blockedByQuota"],
+    ["recorded above metadata", 7, 6, 6, "UNSAFE_QUOTA_RELEASE", "blockedByQuota"],
+    ["legacy zero size with content", 0, 0, 6, "FILE_SIZE_MISMATCH", "blockedByStorageIntegrity"],
+    ["a missing file", 6, 6, null, "MISSING_STORAGE_FILE", "blockedByStorageIntegrity"],
+])("blocks %s and names the cause", async (_name, recorded, size, stored, reason, counter) => {
+    const userId = await user(recorded);
+    const path = stored === null ? "documents/" + randomUUID() : await content(stored);
+    const f = await file(userId, null, size, path);
+    await expect(markFileDeleting(f.id, userId)).rejects.toMatchObject({ reason });
+    await expire(userId);
+    expect(await purgeDeletedUsers({ now })).toMatchObject({ [counter]: 1, blockedBySharedProjects: 0, failed: 0 });
+    expect(await balance(userId)).toBe(BigInt(recorded));
+    expect(await prisma.userFile.findUniqueOrThrow({ where: { id: f.id } })).toMatchObject({ deletionStatus: "active" });
+});
+
+it("admits exactly as many concurrent reservations as the quota holds", async () => {
+    const userId = await user(Number(STORAGE_QUOTA.MAX_BYTES) - 10);
+    const projectId = await project(userId);
+    const upload = () => createUserFileRecord({
+        userId, projectId, storagePath: "documents/" + randomUUID(), fileSize: 5, originalFileName: "fixture.pdf",
+    });
+    const results = await contend(userId, [upload, upload, upload]);
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(2);
+    expect(results.find(r => r.status === "rejected")).toMatchObject({ reason: { message: "STORAGE_QUOTA_EXCEEDED" } });
+    expect(await balance(userId)).toBe(STORAGE_QUOTA.MAX_BYTES);
+    expect(await prisma.userFile.count({ where: { userId } })).toBe(2);
+});
+
+it("keeps a concurrent upload charged while an older file is released", async () => {
+    const userId = await user(7);
+    const projectId = await project(userId);
+    const old = await file(userId, projectId, 7, await content(7));
+    const candidate = await markFileDeleting(old.id, userId);
+    if (!candidate) throw Error("admission failed");
+    await removeStoredFilePaths(candidate);
+    const results = await contend<unknown>(userId, [
+        () => markFileDeleted(old.id, userId),
+        () => createUserFileRecord({
+            userId, projectId, storagePath: "documents/" + randomUUID(), fileSize: 5, originalFileName: "fixture.pdf",
+        }),
+    ]);
+    expect(results.every(r => r.status === "fulfilled")).toBe(true);
+    expect(await balance(userId)).toBe(BigInt(5));
+});
+
+it("purges the next account while an earlier one waits for its files", async () => {
+    const waitingUser = await user(6);
+    const f = await file(waitingUser, null, 6, await content(6));
+    await expire(waitingUser);
+    const next = await user();
+    await expire(next);
+    const schedule = { last: null };
+    // A freshly admitted file is left alone for five minutes before it is removed.
+    expect(await purgeDeletedUsers({ now, limit: 1, schedule })).toMatchObject({ waitingForFiles: 1 });
+    expect(await purgeDeletedUsers({ now, limit: 1, schedule })).toMatchObject({ purged: 1 });
+    expect(await prisma.user.findUnique({ where: { id: next } })).toBeNull();
+    expect(await balance(waitingUser)).toBe(BigInt(6));
+    expect(await prisma.userFile.findUniqueOrThrow({ where: { id: f.id } })).toMatchObject({ deletionStatus: "deleting" });
 });

@@ -9,6 +9,7 @@ import { FILE_DELETION_STATUS } from "../../lib/shared/constants/fileDeletionSta
 import { NOTIFICATION_AUDIENCE, NOTIFICATION_TYPE } from "../../lib/notifications/constants.ts";
 import { ROLES } from "../../lib/shared/constants/roles.ts";
 import { storageChecks } from "./storage.mjs";
+import { createAssessments } from "./quotaAssessment.mjs";
 
 const { sql } = Prisma;
 const documents = [
@@ -368,6 +369,7 @@ FROM UserFile t LEFT JOIN Project p ON p.id=t.projectId LEFT JOIN User u ON u.id
         largestReleaseBytes: 0n,
         outstandingReleaseBytes: 0n,
     };
+    const assessments = createAssessments(options.sampleLimit);
     quota.metrics.logicalQuotaComplete = false;
     quota.metrics.logicalQuotaComplete = await scan(
         "quota",
@@ -377,18 +379,27 @@ CAST(t.storage_used_bytes AS CHAR) AS recorded,
 CAST(COALESCE(q.activeBytes,0) AS CHAR) AS activeBytes,
 CAST(COALESCE(q.deletingBytes,0) AS CHAR) AS deletingBytes,
 CAST(COALESCE(q.largestRelease,0) AS CHAR) AS largestRelease,
-CAST(COALESCE(q.outstanding,0) AS CHAR) AS outstanding,q.uncertain,q.missingMetadata
+CAST(COALESCE(q.outstanding,0) AS CHAR) AS outstanding,q.uncertain,q.missingMetadata,
+CAST(COALESCE(q.activePrimary,0) AS CHAR) AS activePrimary,
+CAST(COALESCE(q.activeAttachments,0) AS CHAR) AS activeAttachments,
+CAST(COALESCE(q.legacyZero,0) AS CHAR) AS legacyZero,
+CAST(COALESCE(q.legacyZeroAttached,0) AS CHAR) AS legacyZeroAttached
 FROM User t
 JOIN LATERAL (
  SELECT SUM(IF(BINARY f.deletion_status='active',a.bytes,0)) AS activeBytes,
  SUM(IF(BINARY f.deletion_status='deleting',a.bytes,0)) AS deletingBytes,
  MAX(IF(BINARY f.deletion_status='deleting',GREATEST(a.bytes,0),0)) AS largestRelease,
  SUM(IF(BINARY f.deletion_status='deleting',GREATEST(a.bytes,0),0)) AS outstanding,
+ SUM(IF(BINARY f.deletion_status='active',CAST(f.file_size AS DECIMAL(40,0)),0)) AS activePrimary,
+ SUM(IF(BINARY f.deletion_status='active',a.attached,0)) AS activeAttachments,
+ SUM(BINARY f.deletion_status='active' AND f.file_size=0) AS legacyZero,
+ SUM(BINARY f.deletion_status='active' AND f.file_size=0 AND a.items>0) AS legacyZeroAttached,
  MAX(f.file_size=0 OR a.invalidSize OR BINARY f.deletion_status NOT IN ('active','deleting')) AS uncertain,
  MAX(f.file_size IS NULL OR f.deletion_status IS NULL OR a.missingSize) AS missingMetadata
  FROM UserFile f
  JOIN LATERAL (
  SELECT CAST(f.file_size AS DECIMAL(40,0))+COALESCE(SUM(x.fileSize),0) AS bytes,
+ COALESCE(SUM(x.fileSize),0) AS attached, COUNT(*) AS items,
  COALESCE(MIN(x.fileSize),1)<=0 AS invalidSize, COUNT(x.fileSize)<>COUNT(*) AS missingSize
  FROM AttachmentFile x WHERE x.userFileId=f.id
  ) a ON TRUE
@@ -398,6 +409,7 @@ JOIN LATERAL (
             if (r.missingMetadata || r.recorded === null) {
                 quota.issue("missingMetadata", { userId: r.id });
                 quota.partial("missing quota metadata");
+                assessments.add(r, disk.account(r.id));
                 return;
             }
             const recorded = BigInt(r.recorded);
@@ -406,6 +418,7 @@ JOIN LATERAL (
             const logical = active + deleting;
             const largestRelease = BigInt(r.largestRelease);
             const outstanding = BigInt(r.outstanding);
+            assessments.add(r, disk.account(r.id));
             totals.recordedBytes += recorded;
             totals.activeLogicalBytes += active;
             totals.deletingLogicalBytes += deleting;
@@ -445,6 +458,7 @@ JOIN LATERAL (
     if (quota.metrics.missingMetadata) quota.metrics.logicalQuotaComplete = false;
     if (quota.metrics.logicalQuotaComplete) Object.assign(quota.metrics, totals);
     else quota.metrics.partialTotals = totals;
+    Object.assign(quota.metrics, assessments.report());
 
     await scan(
         "reportFiles",

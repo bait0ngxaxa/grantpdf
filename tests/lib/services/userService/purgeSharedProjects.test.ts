@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
     transaction: vi.fn(),
-    userFindMany: vi.fn(),
+    candidates: vi.fn(),
+    userFindFirst: vi.fn(),
+    pendingFiles: vi.fn(),
     projectFindMany: vi.fn(),
     userDeleteMany: vi.fn(),
     auditCreate: vi.fn(),
@@ -15,8 +17,9 @@ vi.mock("@/lib/server/db", () => ({
     prisma: {
         $transaction: mocks.transaction,
         user: {
-            findMany: mocks.userFindMany,
+            findFirst: mocks.userFindFirst,
         },
+        $queryRaw: mocks.candidates,
         project: {
             findMany: mocks.projectFindMany,
         },
@@ -42,7 +45,13 @@ function createTransactionClient(): Record<string, unknown> {
         $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
         user: {
             deleteMany: mocks.userDeleteMany,
+            findFirst: async () => ({
+                deletedAt: new Date(0),
+                purgeAfter: new Date(0),
+                storageUsedBytes: BigInt(0),
+            }),
         },
+        userFile: { count: mocks.pendingFiles },
         auditLog: {
             create: mocks.auditCreate,
         },
@@ -52,7 +61,11 @@ function createTransactionClient(): Record<string, unknown> {
 describe("purgeDeletedUsers shared-project safety", () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        mocks.userFindMany.mockResolvedValue([{ id: 7 }]);
+        // A repeated or wrapped page is empty, as each account is due only once here.
+        mocks.candidates.mockReset().mockResolvedValue([]);
+        mocks.candidates.mockResolvedValueOnce([{ id: 7, position: "1.000000" }]);
+        mocks.userFindFirst.mockResolvedValue(null);
+        mocks.pendingFiles.mockResolvedValue(1);
         mocks.projectFindMany.mockResolvedValue([]);
         mocks.markUserFilesDeleting.mockResolvedValue(2);
         mocks.reconcileDeletingFiles.mockResolvedValue({
@@ -86,6 +99,15 @@ describe("purgeDeletedUsers shared-project safety", () => {
             waitingForFiles: 0,
             blockedBySharedProjects: 1,
             failed: 0,
+            processed: 0,
+            blockedByQuota: 0,
+            blockedByStorageIntegrity: 0,
+            blockedBySafetyLimit: 0,
+            noLongerEligible: 0,
+            alreadyPurged: 0,
+            scanBudgetExhausted: false,
+            moreCandidates: false,
+            oldestDueAgeSeconds: null,
         });
 
         expect(mocks.markUserFilesDeleting).not.toHaveBeenCalled();
@@ -156,6 +178,15 @@ describe("purgeDeletedUsers shared-project safety", () => {
             waitingForFiles: 0,
             blockedBySharedProjects: 1,
             failed: 0,
+            processed: 1,
+            blockedByQuota: 0,
+            blockedByStorageIntegrity: 0,
+            blockedBySafetyLimit: 0,
+            noLongerEligible: 0,
+            alreadyPurged: 0,
+            scanBudgetExhausted: false,
+            moreCandidates: false,
+            oldestDueAgeSeconds: null,
         });
 
         expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(7, expect.any(Date));
@@ -176,12 +207,10 @@ describe("purgeDeletedUsers shared-project safety", () => {
         const warnSpy = vi
             .spyOn(console, "warn")
             .mockImplementation(() => undefined);
-        mocks.userFindMany.mockResolvedValue([
-            { id: 7 },
-            { id: 8 },
-            { id: 9 },
-            { id: 10 },
-        ]);
+        mocks.candidates.mockReset().mockResolvedValue([]);
+        mocks.candidates.mockResolvedValueOnce(
+            [7, 8, 9, 10].map((id) => ({ id, position: "1.000000" })),
+        );
         mocks.projectFindMany
             .mockResolvedValueOnce([
                 { id: 70, coOwners: [{ id: 21 }], files: [], reports: [] },
@@ -204,6 +233,15 @@ describe("purgeDeletedUsers shared-project safety", () => {
             waitingForFiles: 1,
             blockedBySharedProjects: 1,
             failed: 1,
+            processed: 3,
+            blockedByQuota: 0,
+            blockedByStorageIntegrity: 0,
+            blockedBySafetyLimit: 0,
+            noLongerEligible: 0,
+            alreadyPurged: 0,
+            scanBudgetExhausted: false,
+            moreCandidates: false,
+            oldestDueAgeSeconds: null,
         });
 
         expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(8, expect.any(Date));
