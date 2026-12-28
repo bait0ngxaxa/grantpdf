@@ -106,6 +106,26 @@ describe("ProjectReportModal", () => {
         expect(server.stored.size).toBe(1);
     });
 
+    it("does not repeat a lost report under a co-owner who signed in meanwhile", async () => {
+        const onClose = vi.fn();
+        render(<ProjectReportModal isOpen project={project} userId="7" onClose={onClose} />);
+        server.account.current = "7";
+        selectFile();
+        server.script.push("lost", "lost", "lost");
+        clickSubmit();
+        await screen.findByText("ยังไม่สามารถยืนยันผลการบันทึกได้");
+        server.account.current = "8";
+        fireEvent.click(screen.getByRole("button", { name: "ตรวจสอบคำขอเดิมอีกครั้ง" }));
+        expect(await screen.findByText("บัญชีที่เข้าสู่ระบบเปลี่ยนไปแล้ว")).toBeInTheDocument();
+        expect(server.stored.size).toBe(1);
+        expect(onClose).not.toHaveBeenCalled();
+
+        server.account.current = "7";
+        fireEvent.click(screen.getByRole("button", { name: "ตรวจสอบคำขอเดิมอีกครั้ง" }));
+        await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+        expect(server.stored.size).toBe(1);
+    });
+
     it("submits once for a double click and allows an identical later report", async () => {
         const onClose = vi.fn();
         render(<ProjectReportModal isOpen project={project} userId="7" onClose={onClose} />);

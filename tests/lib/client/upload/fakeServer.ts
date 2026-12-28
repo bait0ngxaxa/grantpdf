@@ -7,6 +7,9 @@ export interface Attempt {
     method: string;
     key: string;
     body: FormData;
+    /** The account whose cookie the browser sends, not the one the page shows. */
+    account: string;
+    expectedUserId: string | null;
 }
 
 export const json = (body: unknown, status = 200, code?: string): Response =>
@@ -22,16 +25,26 @@ export const json = (body: unknown, status = 200, code?: string): Response =>
  * Stands in for the mutation endpoints: one stored result per idempotency key,
  * replayed on repetition. `script` replaces single responses, in order. "lost"
  * stores the result and then drops the connection.
+ *
+ * `account.current` signs the browser in as a user who may use every project,
+ * like a co-owner. Records then belong to that user, as on the real server, and
+ * a request that names another expected user is refused.
  */
 export function stubServer(respond: (id: number, attempt: Attempt) => unknown) {
     const attempts: Attempt[] = [];
     const stored = new Map<string, unknown>();
     const script: (Handler | "lost")[] = [];
+    const account = { current: "" };
 
     const commit = (attempt: Attempt): Response => {
-        const replayed = stored.has(attempt.key);
-        if (!replayed) stored.set(attempt.key, respond(stored.size + 1, attempt));
-        const response = json(stored.get(attempt.key));
+        const { expectedUserId } = attempt;
+        if (attempt.account && expectedUserId !== null && expectedUserId !== attempt.account) {
+            return json({}, 403, "OPERATION_ACCOUNT_MISMATCH");
+        }
+        const record = attempt.account ? `${attempt.account}:${attempt.key}` : attempt.key;
+        const replayed = stored.has(record);
+        if (!replayed) stored.set(record, respond(stored.size + 1, attempt));
+        const response = json(stored.get(record));
         if (replayed) response.headers.set("Idempotent-Replayed", "true");
         return response;
     };
@@ -44,6 +57,8 @@ export function stubServer(respond: (id: number, attempt: Attempt) => unknown) {
                 method: init.method ?? "GET",
                 key: new Headers(init.headers).get("Idempotency-Key") ?? "",
                 body: init.body as FormData,
+                account: account.current,
+                expectedUserId: new Headers(init.headers).get("X-Expected-User-Id"),
             };
             attempts.push(attempt);
             if (attempt.method === "DELETE") return json({ success: true });
@@ -55,7 +70,7 @@ export function stubServer(respond: (id: number, attempt: Attempt) => unknown) {
             return step ? step(attempt) : commit(attempt);
         }),
     );
-    return { attempts, stored, script, commit, keys: () => attempts.map(({ key }) => key) };
+    return { attempts, stored, script, commit, account, keys: () => attempts.map(({ key }) => key) };
 }
 
 /** jsdom files cannot be read as buffers, unlike files in every browser. */

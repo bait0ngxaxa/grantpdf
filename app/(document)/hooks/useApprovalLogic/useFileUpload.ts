@@ -14,7 +14,6 @@ export class AttachmentUploadError extends Error {}
 
 /** One selected attachment. The File object is its identity, never its name. */
 interface AttachmentUpload {
-    owner: string;
     key: string;
     body: FormData;
     uncertain: boolean;
@@ -29,18 +28,24 @@ function unresolvedMessage(phase: UnresolvedPhase, fileName: string): string {
     if (phase === "unknown") {
         return `ยังไม่สามารถยืนยันผลการอัปโหลดไฟล์แนบ "${fileName}" ได้ กรุณาส่งอีกครั้งเพื่อตรวจสอบคำขอเดิม ระบบจะไม่อัปโหลดไฟล์ซ้ำ`;
     }
+    if (phase === "account_mismatch") {
+        return `ยังไม่สามารถยืนยันผลการอัปโหลดไฟล์แนบ "${fileName}" ได้ เพราะเบราว์เซอร์เข้าสู่ระบบด้วยบัญชีอื่นอยู่ กรุณาเข้าสู่ระบบด้วยบัญชีเดิมในแท็บอื่น แล้วกลับมาส่งอีกครั้งที่หน้านี้`;
+    }
     if (phase === "processing") {
         return `ไฟล์แนบ "${fileName}" กำลังอัปโหลดอยู่ กรุณารอสักครู่แล้วส่งอีกครั้ง`;
     }
     return `ไฟล์แนบ "${fileName}" ต้องได้รับการตรวจสอบ กรุณาตรวจสอบรายการเอกสาร หากไม่พบไฟล์ ให้นำไฟล์นี้ออกแล้วเลือกใหม่`;
 }
 
-async function deleteUploadedFile(fileId: string): Promise<void> {
+async function deleteUploadedFile(
+    fileId: string,
+    userId: string,
+): Promise<void> {
     try {
         const response = await fetchWithUploadRetry(
             `/api/user-docs/${encodeURIComponent(fileId)}`,
             { method: "DELETE" },
-            createUploadIdempotencyKey(),
+            { key: createUploadIdempotencyKey(), userId },
         );
         if (!response.ok && response.status !== 404) {
             console.error(`Failed to clean up uploaded file ${fileId}`);
@@ -58,30 +63,46 @@ export function useFileUpload({
     session,
     projectId,
 }: UseFileUploadProps): UseFileUploadReturn {
-    const uploads = useRef(new Map<File, AttachmentUpload>());
-    const userId = session?.user?.id;
+    // By account and project, so changing either never loses an upload's key.
+    const uploadsByOwner = useRef(
+        new Map<string, Map<File, AttachmentUpload>>(),
+    );
+    const userId = session?.user?.id ?? "";
     const userEmail = session?.user?.email;
-    const owner = `${userId ?? ""}:${projectId}`;
+    const owner = `${userId}:${projectId}`;
+
+    const getUploads = useCallback((): Map<File, AttachmentUpload> => {
+        const existing = uploadsByOwner.current.get(owner);
+        if (existing) return existing;
+        const created = new Map<File, AttachmentUpload>();
+        uploadsByOwner.current.set(owner, created);
+        return created;
+    }, [owner]);
 
     const uploadAttachmentFiles = useCallback(
-        async (files: File[]): Promise<string[]> => {
+        async (
+            files: File[],
+            isCurrent: () => boolean,
+        ): Promise<string[]> => {
             if (!projectId) {
                 throw new AttachmentUploadError(
                     "กรุณาเลือกโครงการก่อนอัปโหลดไฟล์",
                 );
             }
 
+            const uploads = getUploads();
             const fileIds: string[] = [];
             for (const file of files) {
-                let upload = uploads.current.get(file);
-                if (!upload || upload.owner !== owner) {
+                // A replaced operation must not add files that nobody will use.
+                if (!isCurrent()) return fileIds;
+                let upload = uploads.get(file);
+                if (!upload) {
                     const body = new FormData();
                     body.append("file", file);
                     body.append("projectId", projectId);
                     if (userId) body.append("userId", userId);
                     if (userEmail) body.append("userEmail", userEmail);
                     upload = {
-                        owner,
                         key: createUploadIdempotencyKey(),
                         body,
                         uncertain: false,
@@ -89,7 +110,7 @@ export function useFileUpload({
                         replayed: false,
                         adopted: false,
                     };
-                    uploads.current.set(file, upload);
+                    uploads.set(file, upload);
                 }
                 if (upload.fileId !== null) {
                     fileIds.push(upload.fileId);
@@ -100,10 +121,13 @@ export function useFileUpload({
                 const result = await fetchWithUploadRetry(
                     "/api/file-upload",
                     { method: "POST", body: current.body },
-                    current.key,
-                    undefined,
-                    () => {
-                        current.uncertain = true;
+                    {
+                        key: current.key,
+                        userId,
+                        isCurrent,
+                        onUnknownAttempt: () => {
+                            current.uncertain = true;
+                        },
                     },
                 )
                     .then((response) =>
@@ -120,7 +144,7 @@ export function useFileUpload({
                     });
 
                 if (result.phase === "failed") {
-                    uploads.current.delete(file);
+                    uploads.delete(file);
                     throw new AttachmentUploadError(result.message);
                 }
                 if (result.phase !== "completed") {
@@ -135,33 +159,42 @@ export function useFileUpload({
             }
             return fileIds;
         },
-        [owner, projectId, userId, userEmail],
+        [getUploads, projectId, userId, userEmail],
     );
 
-    const adoptAttachmentFiles = useCallback((files: File[]): void => {
-        for (const file of files) {
-            const upload = uploads.current.get(file);
-            if (upload) upload.adopted = true;
-        }
-    }, []);
+    const hasStoredAttachments = useCallback(
+        (): boolean =>
+            [...getUploads().values()].some(
+                ({ fileId, uncertain }) => fileId !== null || uncertain,
+            ),
+        [getUploads],
+    );
+
+    const adoptAttachmentFiles = useCallback(
+        (files: File[]): void => {
+            for (const file of files) {
+                const upload = getUploads().get(file);
+                if (upload) upload.adopted = true;
+            }
+        },
+        [getUploads],
+    );
 
     const discardAttachmentsExcept = useCallback(
         async (files: File[]): Promise<void> => {
             const kept = new Set(files);
-            const removed = [...uploads.current].filter(
-                ([file, upload]) => !kept.has(file) || upload.owner !== owner,
-            );
+            const uploads = getUploads();
+            const removed = [...uploads].filter(([file]) => !kept.has(file));
             await Promise.all(
                 removed.map(async ([file, upload]) => {
-                    uploads.current.delete(file);
+                    uploads.delete(file);
                     const { fileId } = upload;
                     if (
                         fileId !== null &&
-                        upload.owner === owner &&
                         !upload.replayed &&
                         !upload.adopted
                     ) {
-                        await deleteUploadedFile(fileId);
+                        await deleteUploadedFile(fileId, userId);
                         return;
                     }
                     if (fileId !== null || upload.uncertain) {
@@ -170,11 +203,12 @@ export function useFileUpload({
                 }),
             );
         },
-        [owner],
+        [getUploads, userId],
     );
 
     return {
         uploadAttachmentFiles,
+        hasStoredAttachments,
         adoptAttachmentFiles,
         discardAttachmentsExcept,
     };

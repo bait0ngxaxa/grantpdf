@@ -72,7 +72,8 @@ export function useFileUpload({
                     setUploadMessage(result.message);
                 }
             } finally {
-                setIsUploading(false);
+                // The form may have moved on to an operation of its own.
+                if (!isBusy()) setIsUploading(false);
             }
         },
         [

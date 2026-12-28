@@ -9,8 +9,12 @@ export type UnresolvedPhase =
     | "processing"
     | "recovery_required"
     | "payload_conflict"
-    /** Left by a page that was closed or reloaded, so it cannot be replayed. */
-    | "unverified";
+    /** Another account is signed in, so only the original one can check. */
+    | "account_mismatch"
+    /** Held by another form or an earlier page, so it cannot be replayed here. */
+    | "unverified"
+    /** As above, but the main request was not sent when this was read. */
+    | "preparation_unverified";
 
 export type OperationResult<T> =
     | { phase: "completed"; data: T; replayed: boolean }
@@ -24,6 +28,7 @@ const PHASE_BY_CODE: Readonly<Record<string, UnresolvedPhase | "failed">> = {
     [IDEMPOTENCY_CODES.RECOVERY_REQUIRED]: "recovery_required",
     [IDEMPOTENCY_CODES.COMMIT_UNKNOWN]: "unknown",
     [IDEMPOTENCY_CODES.FAILED]: "failed",
+    [IDEMPOTENCY_CODES.ACCOUNT_MISMATCH]: "account_mismatch",
 };
 
 /**
@@ -38,6 +43,8 @@ function isRefusedBeforeWork(status: number): boolean {
 export function isUnknownOutcome(response: Response): boolean {
     if (response.ok) return false;
     const code = response.headers.get(IDEMPOTENCY_HEADERS.OUTCOME);
+    // Another account's refusal stored nothing, whatever came before it.
+    if (code === IDEMPOTENCY_CODES.ACCOUNT_MISMATCH) return false;
     if (code) return PHASE_BY_CODE[code] !== "failed";
     return !isRefusedBeforeWork(response.status);
 }
@@ -85,6 +92,7 @@ export async function readOperationResult<T>(
         response.headers.get(IDEMPOTENCY_HEADERS.OUTCOME) ?? bodyCode;
     const phase = code ? PHASE_BY_CODE[code] : undefined;
     if (phase === "failed") return failed;
+    if (phase === "account_mismatch" && !uncertain) return failed;
     if (phase) return { phase, detail: null };
 
     if (!isRefusedBeforeWork(response.status)) {

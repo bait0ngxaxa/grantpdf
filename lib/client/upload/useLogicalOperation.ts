@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useRef, useState } from "react";
-import { createUploadIdempotencyKey } from "./request";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { isCanonicalId } from "@/lib/shared/http/id";
+import { createUploadIdempotencyKey, type OperationAttempt } from "./request";
 import {
     isSameFormData,
     readOperationResult,
@@ -9,24 +10,35 @@ import {
     type UnresolvedPhase,
 } from "./operationOutcome";
 import {
-    clearPendingMarker,
-    hasPendingMarker,
-    setPendingMarker,
+    clearPendingMarkerIfOwned,
+    holdPendingMarker,
+    ownsPendingMarker,
+    readPendingMarker,
+    type PendingMarker,
 } from "./pendingOperationMarker";
 
 export interface OperationRequest {
     url: string;
     /** What the user submitted. Compared with the original before a retry. */
     content: FormData;
-    /** Builds the body of a new operation. Omitted when content is the body. */
-    prepareBody?: () => Promise<FormData>;
+    /**
+     * Builds the body of a new operation. Omitted when content is the body.
+     * It must start no further upload once isCurrent returns false.
+     */
+    prepareBody?: (isCurrent: () => boolean) => Promise<FormData>;
+    /** Asked when prepareBody fails. Without it, something may be stored. */
+    preparationMayHaveStored?: () => boolean;
 }
 
 interface PendingOperation {
-    key: string;
+    readonly key: string;
+    readonly userId: string;
+    /** Proves ownership of the marker. Unrelated to the key or the content. */
+    readonly token: string;
     url: string;
     content: FormData;
-    body: FormData;
+    /** Null until preparation succeeds. Never changes after the first request. */
+    body: FormData | null;
     uncertain: boolean;
 }
 
@@ -42,8 +54,7 @@ interface UseLogicalOperationOptions<T> {
     send: (
         url: string,
         init: RequestInit,
-        key: string,
-        onUnknownAttempt: () => void,
+        attempt: OperationAttempt,
     ) => Promise<Response>;
     parseSuccess: (body: unknown) => T | null;
     failureMessage: string;
@@ -53,17 +64,35 @@ export interface UseLogicalOperationReturn<T> {
     unresolved: UnresolvedOperation | null;
     /** Reads the synchronous guard, unlike state set during the same event. */
     isBusy: () => boolean;
-    /** Returns null when another submission of this operation is running. */
+    /**
+     * Returns null when another submission of this operation is running, or when
+     * the form has moved to another scope or closed before the result arrived.
+     */
     submit: (request: OperationRequest) => Promise<OperationResult<T> | null>;
     /** Sends the original request again, ignoring edits made since. */
     retry: () => Promise<OperationResult<T> | null>;
-    /** Gives up the old operation after the user has checked its result. */
+    /**
+     * Gives up the operation that this form shows, after the user has checked
+     * its result. An operation that the form has not shown yet is shown instead.
+     */
     startNew: () => void;
 }
 
+function isSameMarker(
+    left: PendingMarker | null | undefined,
+    right: PendingMarker,
+): boolean {
+    return (
+        left?.operationToken === right.operationToken &&
+        left.stage === right.stage
+    );
+}
+
 /**
- * Gives one user operation one idempotency key from its first submission until
- * its outcome is known. The key and the exact body live in memory only.
+ * Gives one user operation one idempotency key and one account from its first
+ * submission until its outcome is known. The key and the exact body live in
+ * memory only. The tab-wide marker decides which operation holds the scope: it
+ * is taken before any other work, and only its owner may change it.
  */
 export function useLogicalOperation<T>({
     userId,
@@ -76,9 +105,20 @@ export function useLogicalOperation<T>({
     const id = `${userId}:${scope}`;
     const operations = useRef(new Map<string, PendingOperation>());
     const running = useRef(new Set<string>());
+    /** The foreign operation shown to the user, until they dismiss it. */
+    const shownMarkers = useRef(new Map<string, PendingMarker | null>());
+    /** Null while unmounted. */
+    const activeId = useRef<string | null>(null);
     const [unresolvedById, setUnresolvedById] = useState<
         Readonly<Record<string, UnresolvedOperation | null>>
     >({});
+
+    useEffect(() => {
+        activeId.current = id;
+        return () => {
+            activeId.current = null;
+        };
+    }, [id]);
 
     const show = useCallback(
         (value: UnresolvedOperation | null): void =>
@@ -86,17 +126,39 @@ export function useLogicalOperation<T>({
         [id],
     );
 
+    const showOther = useCallback((): UnresolvedOperation => {
+        const marker = readPendingMarker(id);
+        shownMarkers.current.set(id, marker);
+        const unresolved = {
+            phase:
+                marker?.stage === "preparing"
+                    ? "preparation_unverified"
+                    : "unverified",
+            detail: null,
+        } as const;
+        show(unresolved);
+        return unresolved;
+    }, [id, show]);
+
     const run = useCallback(
-        async (operation: PendingOperation): Promise<OperationResult<T>> => {
-            setPendingMarker(id);
+        async (
+            operation: PendingOperation,
+            body: FormData,
+        ): Promise<OperationResult<T>> => {
+            const { key, token } = operation;
+            if (!holdPendingMarker(id, token, "sending")) return showOther();
             let result: OperationResult<T>;
             try {
                 const response = await send(
                     operation.url,
-                    { method: "POST", body: operation.body },
-                    operation.key,
-                    () => {
-                        operation.uncertain = true;
+                    { method: "POST", body },
+                    {
+                        key,
+                        userId: operation.userId,
+                        isCurrent: () => ownsPendingMarker(id, token),
+                        onUnknownAttempt: () => {
+                            operation.uncertain = true;
+                        },
                     },
                 );
                 result = await readOperationResult(
@@ -113,7 +175,7 @@ export function useLogicalOperation<T>({
 
             if (result.phase === "completed" || result.phase === "failed") {
                 operations.current.delete(id);
-                clearPendingMarker(id);
+                clearPendingMarkerIfOwned(id, token);
                 show(null);
             } else {
                 operation.uncertain = true;
@@ -121,7 +183,7 @@ export function useLogicalOperation<T>({
             }
             return result;
         },
-        [id, send, parseSuccess, failureMessage, show],
+        [id, send, parseSuccess, failureMessage, show, showOther],
     );
 
     const exclusively = useCallback(
@@ -132,9 +194,41 @@ export function useLogicalOperation<T>({
             if (active.has(id)) return null;
             active.add(id);
             try {
-                return await action();
+                const result = await action();
+                // The form now shows something else, which this must not change.
+                return activeId.current === id ? result : null;
+            } catch (error) {
+                if (activeId.current === id) throw error;
+                console.error("Preparation failed after its form closed:", error);
+                return null;
             } finally {
                 active.delete(id);
+            }
+        },
+        [id],
+    );
+
+    const prepare = useCallback(
+        async (
+            operation: PendingOperation,
+            { content, prepareBody, preparationMayHaveStored }: OperationRequest,
+        ): Promise<FormData | null> => {
+            if (!prepareBody) return content;
+            const isCurrent = (): boolean =>
+                ownsPendingMarker(id, operation.token);
+            try {
+                const body = await prepareBody(isCurrent);
+                if (isCurrent()) return body;
+                operations.current.delete(id);
+                return null;
+            } catch (error) {
+                // The main request was not sent. The operation stays only to warn
+                // about what preparation may have stored.
+                if (!isCurrent() || preparationMayHaveStored?.() === false) {
+                    operations.current.delete(id);
+                    clearPendingMarkerIfOwned(id, operation.token);
+                }
+                throw error;
             }
         },
         [id],
@@ -143,12 +237,22 @@ export function useLogicalOperation<T>({
     const submit = useCallback(
         (request: OperationRequest) =>
             exclusively(async () => {
+                if (!isCanonicalId(userId)) {
+                    return {
+                        phase: "failed",
+                        message: "คุณต้องเข้าสู่ระบบก่อน",
+                        code: null,
+                    };
+                }
+                // Only startNew lifts a warning, even if its marker is gone.
+                if (shownMarkers.current.has(id)) return showOther();
+
                 const pending = operations.current.get(id);
-                if (pending) {
+                if (pending?.body) {
                     const isUnchanged =
                         pending.url === request.url &&
                         (await isSameFormData(pending.content, request.content));
-                    if (isUnchanged) return run(pending);
+                    if (isUnchanged) return run(pending, pending.body);
                     const conflict = {
                         phase: "payload_conflict",
                         detail: null,
@@ -156,48 +260,64 @@ export function useLogicalOperation<T>({
                     show(conflict);
                     return conflict;
                 }
-                if (hasPendingMarker(id)) {
-                    const unverified = {
-                        phase: "unverified",
-                        detail: null,
-                    } as const;
-                    show(unverified);
-                    return unverified;
-                }
 
-                const body = request.prepareBody
-                    ? await request.prepareBody()
-                    : request.content;
+                // Nothing was sent for an operation whose preparation failed, so
+                // it may continue with edited content.
                 const operation: PendingOperation = {
-                    key: createUploadIdempotencyKey(),
+                    key: pending?.key ?? createUploadIdempotencyKey(),
+                    userId,
+                    token: pending?.token ?? crypto.randomUUID(),
                     url: request.url,
                     content: request.content,
-                    body,
+                    body: null,
                     uncertain: false,
                 };
+                const stage = request.prepareBody ? "preparing" : "sending";
+                // No await may come before this line on the path to it.
+                if (!holdPendingMarker(id, operation.token, stage)) {
+                    return showOther();
+                }
                 operations.current.set(id, operation);
-                return run(operation);
+                const body = await prepare(operation, request);
+                if (!body) return showOther();
+                operation.body = body;
+                return run(operation, body);
             }),
-        [exclusively, id, run, show],
+        [exclusively, id, userId, prepare, run, show, showOther],
     );
 
     const retry = useCallback(
         () =>
             exclusively(async () => {
+                if (shownMarkers.current.has(id)) return showOther();
                 const pending = operations.current.get(id);
-                return pending ? run(pending) : null;
+                return pending?.body ? run(pending, pending.body) : null;
             }),
-        [exclusively, id, run],
+        [exclusively, id, run, showOther],
     );
 
-    const isBusy = useCallback(() => running.current.has(id), [id]);
+    const isBusy = useCallback(
+        () => activeId.current !== null && running.current.has(activeId.current),
+        [],
+    );
 
     const startNew = useCallback((): void => {
         if (running.current.has(id)) return;
+        const marker = readPendingMarker(id);
+        if (marker) {
+            const isShown =
+                marker.operationToken === operations.current.get(id)?.token ||
+                isSameMarker(shownMarkers.current.get(id), marker);
+            if (!isShown) {
+                showOther();
+                return;
+            }
+            clearPendingMarkerIfOwned(id, marker.operationToken);
+        }
         operations.current.delete(id);
-        clearPendingMarker(id);
+        shownMarkers.current.delete(id);
         show(null);
-    }, [id, show]);
+    }, [id, show, showOther]);
 
     return {
         unresolved: unresolvedById[id] ?? null,

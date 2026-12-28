@@ -1,15 +1,31 @@
 "use client";
 
 import {
+    EXPECTED_USER_HEADER,
     FILE_UPLOAD,
     IDEMPOTENCY_CODES,
     IDEMPOTENCY_HEADERS,
 } from "@/lib/shared/constants";
+import { isCanonicalId } from "@/lib/shared/http/id";
 import { isUnknownOutcome } from "./operationOutcome";
 
 const UPLOAD_TIMEOUT_ERROR_NAME = "UploadTimeoutError";
 const UPLOAD_TIMEOUT_ERROR_MESSAGE = "UPLOAD_TIMEOUT";
 const RETRYABLE_UPLOAD_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+/** Fixed when an operation starts and sent with every one of its attempts. */
+export interface OperationIdentity {
+    key: string;
+    /** The account that started the operation, not the one signed in now. */
+    userId: string;
+}
+
+export interface OperationAttempt extends OperationIdentity {
+    /** False once another operation has replaced this one. */
+    isCurrent?: () => boolean;
+    /** Called for every attempt that may have been stored. */
+    onUnknownAttempt?: () => void;
+}
 
 function createUploadTimeoutError(): Error {
     const error = new Error(UPLOAD_TIMEOUT_ERROR_MESSAGE);
@@ -31,10 +47,12 @@ export function createUploadIdempotencyKey(): string {
 
 export function withUploadIdempotencyKey(
     init: RequestInit,
-    idempotencyKey: string,
+    { key, userId }: OperationIdentity,
 ): RequestInit {
+    if (!isCanonicalId(userId)) throw new Error("EXPECTED_USER_ID_INVALID");
     const headers = new Headers(init.headers);
-    headers.set(IDEMPOTENCY_HEADERS.PRIMARY, idempotencyKey);
+    headers.set(IDEMPOTENCY_HEADERS.PRIMARY, key);
+    headers.set(EXPECTED_USER_HEADER, userId);
     return { ...init, headers };
 }
 
@@ -93,17 +111,16 @@ function waitForRetry(delayMs: number): Promise<void> {
 }
 
 /**
- * Retries with one key. onUnknownAttempt reports every attempt that may have
- * been stored, because the final response describes only the last attempt.
+ * Retries with one key and one expected user. onUnknownAttempt matters because
+ * the final response describes only the last attempt.
  */
 export async function fetchWithUploadRetry(
     input: RequestInfo | URL,
     init: RequestInit,
-    idempotencyKey: string,
+    { isCurrent = () => true, onUnknownAttempt, ...identity }: OperationAttempt,
     timeoutMs: number = FILE_UPLOAD.TIMEOUT_MS,
-    onUnknownAttempt?: () => void,
 ): Promise<Response> {
-    const requestInit = withUploadIdempotencyKey(init, idempotencyKey);
+    const requestInit = withUploadIdempotencyKey(init, identity);
 
     for (let attempt = 0; attempt < FILE_UPLOAD.RETRY_MAX_ATTEMPTS; attempt += 1) {
         try {
@@ -116,6 +133,7 @@ export async function fetchWithUploadRetry(
                 attempt < FILE_UPLOAD.RETRY_MAX_ATTEMPTS - 1;
             if (!shouldRetry) return response;
             await waitForRetry(delayMs);
+            if (!isCurrent()) return response;
         } catch (error) {
             onUnknownAttempt?.();
             const shouldRetry =
@@ -125,6 +143,7 @@ export async function fetchWithUploadRetry(
             await waitForRetry(
                 getRetryDelayMs(null, attempt) ?? FILE_UPLOAD.RETRY_MAX_DELAY_MS,
             );
+            if (!isCurrent()) throw error;
         }
     }
 
@@ -135,8 +154,7 @@ export async function fetchWithUploadRetry(
 export function sendUploadRequest(
     url: string,
     init: RequestInit,
-    key: string,
-    onUnknownAttempt: () => void,
+    attempt: OperationAttempt,
 ): Promise<Response> {
-    return fetchWithUploadRetry(url, init, key, undefined, onUnknownAttempt);
+    return fetchWithUploadRetry(url, init, attempt);
 }

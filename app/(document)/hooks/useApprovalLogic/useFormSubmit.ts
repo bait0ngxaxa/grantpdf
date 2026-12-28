@@ -44,6 +44,7 @@ export function useFormSubmit({
     signatureCanvasData,
     attachmentFiles,
     uploadAttachmentFiles,
+    hasStoredAttachments,
     adoptAttachmentFiles,
     discardAttachmentsExcept,
 }: UseFormSubmitProps): UseFormSubmitReturn {
@@ -68,10 +69,11 @@ export function useFormSubmit({
 
             try {
                 const result = await action();
-                if (!result) return;
-                if (result.phase !== "failed") {
+                // Also without a result: the document may exist all the same.
+                if (result?.phase !== "failed") {
                     adoptAttachmentFiles(sentFiles.current);
                 }
+                if (!result) return;
                 if (result.phase === "completed") {
                     setIsSuccessModalOpen(true);
                 } else if (result.phase === "failed") {
@@ -91,7 +93,8 @@ export function useFormSubmit({
                 );
                 setIsError(true);
             } finally {
-                setIsSubmitting(false);
+                // The form may have moved on to an operation of its own.
+                if (!isBusy()) setIsSubmitting(false);
             }
         },
         [
@@ -198,7 +201,9 @@ export function useFormSubmit({
                 content.append(SELECTED_FILE_FIELD, file);
             }
 
-            const prepareBody = async (): Promise<FormData> => {
+            const prepareBody = async (
+                isCurrent: () => boolean,
+            ): Promise<FormData> => {
                 sentFiles.current = [];
                 void discardAttachmentsExcept(attachmentFiles);
                 const body = new FormData();
@@ -206,7 +211,10 @@ export function useFormSubmit({
                     if (name !== SELECTED_FILE_FIELD) body.append(name, value);
                 }
                 if (attachmentFiles.length > 0) {
-                    const fileIds = await uploadAttachmentFiles(attachmentFiles);
+                    const fileIds = await uploadAttachmentFiles(
+                        attachmentFiles,
+                        isCurrent,
+                    );
                     body.append("attachmentFileIds", JSON.stringify(fileIds));
                 }
                 sentFiles.current = attachmentFiles;
@@ -214,7 +222,12 @@ export function useFormSubmit({
             };
 
             await execute(() =>
-                submit({ url: APPROVAL_ENDPOINT, content, prepareBody }),
+                submit({
+                    url: APPROVAL_ENDPOINT,
+                    content,
+                    prepareBody,
+                    preparationMayHaveStored: hasStoredAttachments,
+                }),
             );
         },
         [
@@ -226,6 +239,7 @@ export function useFormSubmit({
             signatureCanvasData,
             attachmentFiles,
             uploadAttachmentFiles,
+            hasStoredAttachments,
             discardAttachmentsExcept,
             execute,
             submit,

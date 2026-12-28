@@ -1,3 +1,4 @@
+import type { OperationIdentity } from "@/lib/client/upload";
 import { withUploadIdempotencyKey } from "./uploadRequest";
 
 export interface DocumentSuccess {
@@ -11,9 +12,9 @@ export interface DocumentSuccess {
 export function sendDocumentRequest(
     url: string,
     init: RequestInit,
-    key: string,
+    identity: OperationIdentity,
 ): Promise<Response> {
-    return fetch(url, withUploadIdempotencyKey(init, key));
+    return fetch(url, withUploadIdempotencyKey(init, identity));
 }
 
 function readField(value: unknown, key: string): unknown {

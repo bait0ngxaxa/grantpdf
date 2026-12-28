@@ -213,7 +213,8 @@ export const ProjectReportModal: React.FC<ProjectReportModalProps> = ({
             toast.success(message ?? "ส่งรายงานโครงการสำเร็จ");
             onClose();
         } finally {
-            setIsSubmitting(false);
+            // The modal may have moved on to an operation of its own.
+            if (!isBusy()) setIsSubmitting(false);
         }
     };
 

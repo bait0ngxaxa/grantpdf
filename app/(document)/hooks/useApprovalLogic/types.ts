@@ -69,11 +69,22 @@ export interface UseFileUploadProps {
 }
 
 export interface UseFileUploadReturn {
-    /** Uploads what is not confirmed yet and returns the IDs in file order. */
-    uploadAttachmentFiles: (files: File[]) => Promise<string[]>;
+    /**
+     * Uploads what is not confirmed yet and returns the IDs in file order. It
+     * stops early, with fewer IDs, once isCurrent returns false.
+     */
+    uploadAttachmentFiles: (
+        files: File[],
+        isCurrent: () => boolean,
+    ) => Promise<string[]>;
+    /** True when an upload of this form is, or may be, stored. */
+    hasStoredAttachments: () => boolean;
     /** Marks files that a created, or possibly created, document uses. */
     adoptAttachmentFiles: (files: File[]) => void;
-    /** Forgets every other file and deletes those that nothing can be using. */
+    /**
+     * Forgets this account's other files of the project and deletes those that
+     * nothing can be using.
+     */
     discardAttachmentsExcept: (files: File[]) => Promise<void>;
 }
 

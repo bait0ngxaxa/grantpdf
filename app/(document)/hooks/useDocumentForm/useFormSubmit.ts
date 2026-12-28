@@ -72,7 +72,8 @@ export function useFormSubmit<T extends object>({
                     setIsError(true);
                 }
             } finally {
-                setIsSubmitting(false);
+                // The form may have moved on to an operation of its own.
+                if (!isBusy()) setIsSubmitting(false);
             }
         },
         [

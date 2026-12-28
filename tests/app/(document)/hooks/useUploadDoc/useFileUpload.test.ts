@@ -66,6 +66,21 @@ describe("useUploadDoc useFileUpload", () => {
         expect(new Set(server.keys()).size).toBe(2);
     });
 
+    it("does not repeat a lost upload under another account", async () => {
+        const { result } = mount();
+        server.account.current = "1";
+        server.script.push("lost", "lost", "lost");
+        await act(() => result.current.handleUpload());
+        server.account.current = "2";
+        await act(() => result.current.handleUpload());
+        expect(result.current.recovery.unresolved?.phase).toBe("account_mismatch");
+        expect(server.stored.size).toBe(1);
+        server.account.current = "1";
+        await act(async () => result.current.recovery.onRetry());
+        expect(setUploadSuccess).toHaveBeenLastCalledWith(true);
+        expect(server.stored.size).toBe(1);
+    });
+
     it("uploads once for a double click", async () => {
         const { result } = mount();
         await act(() => Promise.all([result.current.handleUpload(), result.current.handleUpload()]));

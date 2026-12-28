@@ -4,7 +4,8 @@ import { fetchWithUploadRetry } from "@/app/(document)/hooks/uploadRequest";
 const fetchMock = vi.fn();
 const onUnknown = vi.fn();
 const send = () =>
-    fetchWithUploadRetry("/api/file-upload", { method: "POST", body: new FormData() }, "upload-key-123", 5_000, onUnknown);
+    fetchWithUploadRetry("/api/file-upload", { method: "POST", body: new FormData() },
+        { key: "upload-key-123", userId: "7", onUnknownAttempt: onUnknown }, 5_000);
 const reply = (status: number, headers: Record<string, string> = {}) =>
     new Response(status === 200 ? "{}" : null, { status, headers });
 /** Runs the retry delays without waiting and returns how long they were. */
@@ -34,6 +35,7 @@ describe("fetchWithUploadRetry", () => {
         expect(fetchMock).toHaveBeenCalledTimes(2);
         for (const [, init] of fetchMock.mock.calls) {
             expect(new Headers(init.headers).get("Idempotency-Key")).toBe("upload-key-123");
+            expect(new Headers(init.headers).get("X-Expected-User-Id")).toBe("7");
         }
         expect(onUnknown).toHaveBeenCalledTimes(status === 429 ? 0 : 1);
     });

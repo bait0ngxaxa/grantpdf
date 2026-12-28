@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useLogicalOperation } from "@/lib/client/upload";
+import { useLogicalOperation, type OperationAttempt } from "@/lib/client/upload";
 import { json, polyfillFileBuffers, stubServer } from "./fakeServer";
 
 const URL = "/api/generate/contract";
@@ -11,7 +11,7 @@ const form = (fields: Record<string, string | File> = { name: "ก" }): FormData
     for (const [key, value] of Object.entries(fields)) data.append(key, value);
     return data;
 };
-const send = (url: string, init: RequestInit, key: string) =>
+const send = (url: string, init: RequestInit, { key }: OperationAttempt) =>
     fetch(url, { ...init, headers: { "Idempotency-Key": key } });
 
 polyfillFileBuffers();

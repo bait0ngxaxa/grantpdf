@@ -40,12 +40,28 @@ const MESSAGES: Readonly<
         description:
             "ระบบยังไม่ได้ส่งข้อมูลที่แก้ไข กรุณาตรวจสอบคำขอเดิมก่อน หรือเริ่มคำขอใหม่ด้วยข้อมูลที่แก้ไขแล้ว",
     },
+    account_mismatch: {
+        title: "บัญชีที่เข้าสู่ระบบเปลี่ยนไปแล้ว",
+        description:
+            "คำขอเดิมส่งด้วยบัญชีเดิมและยังไม่ทราบผล ระบบจึงไม่ส่งซ้ำด้วยบัญชีปัจจุบัน กรุณาเข้าสู่ระบบด้วยบัญชีเดิมในแท็บอื่น แล้วกลับมาตรวจสอบคำขอเดิมที่หน้านี้",
+    },
     unverified: {
         title: "มีคำขอก่อนหน้าที่ยังไม่ได้ยืนยันผล",
         description:
-            "หน้านี้ถูกปิดหรือโหลดใหม่ก่อนทราบผล กรุณาตรวจสอบรายการที่บันทึกไว้ก่อนเริ่มคำขอใหม่",
+            "คำขอนั้นส่งจากหน้าที่ถูกปิด โหลดใหม่ หรือจากฟอร์มอื่นในแท็บนี้ กรุณาตรวจสอบรายการที่บันทึกไว้ก่อนเริ่มคำขอใหม่",
+    },
+    preparation_unverified: {
+        title: "มีคำขอก่อนหน้าที่ยังเตรียมไฟล์แนบไม่เสร็จ",
+        description:
+            "ยังไม่พบว่าส่งเอกสารแล้ว แต่ไฟล์แนบบางไฟล์อาจอัปโหลดไว้แล้ว กรุณาตรวจสอบรายการที่บันทึกไว้ก่อนเริ่มคำขอใหม่",
     },
 };
+
+/** Phases whose original request this form does not hold. */
+const NOT_REPLAYABLE: ReadonlySet<UnresolvedPhase> = new Set([
+    "unverified",
+    "preparation_unverified",
+]);
 
 /** Explains an unresolved request and offers every safe way forward. */
 export function OperationRecoveryNotice({
@@ -57,6 +73,8 @@ export function OperationRecoveryNotice({
 }: OperationRecoveryNoticeProps): React.JSX.Element | null {
     if (!unresolved) return null;
     const { title, description } = MESSAGES[unresolved.phase];
+    // The account signed in now cannot check, or give up, another's request.
+    const canDecide = unresolved.phase !== "account_mismatch";
 
     return (
         <div
@@ -71,7 +89,7 @@ export function OperationRecoveryNotice({
                 </p>
             )}
             <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-                {unresolved.phase !== "unverified" && (
+                {!NOT_REPLAYABLE.has(unresolved.phase) && (
                     <Button
                         type="button"
                         onClick={onRetry}
@@ -86,7 +104,7 @@ export function OperationRecoveryNotice({
                         ตรวจสอบคำขอเดิมอีกครั้ง
                     </Button>
                 )}
-                {check.href ? (
+                {canDecide && check.href && (
                     <Button
                         asChild
                         variant="outline"
@@ -98,7 +116,8 @@ export function OperationRecoveryNotice({
                             {check.label}
                         </Link>
                     </Button>
-                ) : (
+                )}
+                {canDecide && !check.href && (
                     <Button
                         type="button"
                         variant="outline"
@@ -108,20 +127,24 @@ export function OperationRecoveryNotice({
                         {check.label}
                     </Button>
                 )}
-                <Button
-                    type="button"
-                    variant="outline"
-                    onClick={onStartNew}
-                    disabled={isSubmitting}
-                    className="h-11 rounded-xl px-4"
-                >
-                    ตรวจสอบแล้ว เริ่มคำขอใหม่
-                </Button>
+                {canDecide && (
+                    <Button
+                        type="button"
+                        variant="outline"
+                        onClick={onStartNew}
+                        disabled={isSubmitting}
+                        className="h-11 rounded-xl px-4"
+                    >
+                        ตรวจสอบแล้ว เริ่มคำขอใหม่
+                    </Button>
+                )}
             </div>
-            <p className="mt-2 text-xs leading-5">
-                หากคำขอเดิมบันทึกสำเร็จแล้ว
-                การเริ่มคำขอใหม่จะสร้างรายการเพิ่มอีกหนึ่งรายการ
-            </p>
+            {canDecide && (
+                <p className="mt-2 text-xs leading-5">
+                    หากคำขอเดิมบันทึกสำเร็จแล้ว
+                    การเริ่มคำขอใหม่จะสร้างรายการเพิ่มอีกหนึ่งรายการ
+                </p>
+            )}
         </div>
     );
 }

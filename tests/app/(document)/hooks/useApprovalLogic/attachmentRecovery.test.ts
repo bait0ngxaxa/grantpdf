@@ -188,4 +188,117 @@ describe("approval attachment recovery", () => {
         view.unmount();
         expect(deletions()).toEqual([]);
     });
+
+    it("keeps an uncertain upload for its own account, without deleting or repeating it", async () => {
+        server.account.current = "1";
+        const view = mount([pdf("หนึ่ง"), pdf("สอง")]);
+        server.script.push(commit);
+        loseUpload(true);
+        await view.submit();
+        server.account.current = "2";
+        await view.submit();
+        expect(setMessage).toHaveBeenLastCalledWith(expect.stringContaining("ด้วยบัญชีเดิม"));
+        expect(server.stored.size).toBe(2);
+        expect(approvals()).toHaveLength(0);
+
+        server.account.current = "1";
+        await view.submit();
+        expect(sentIds(approvals()[0])).toEqual(["file-1", "file-2"]);
+        expect(new Set(uploads().map(({ key }) => key)).size).toBe(2);
+        expect(server.stored.size).toBe(3);
+        expect(deletions()).toEqual([]);
+    });
+
+    it("stops when the account changes between two attachments", async () => {
+        server.account.current = "1";
+        const view = mount([pdf("หนึ่ง"), pdf("สอง")]);
+        server.script.push((attempt) => {
+            const response = commit(attempt);
+            server.account.current = "2";
+            return response;
+        });
+        await view.submit();
+        expect(server.stored.size).toBe(1);
+        expect(approvals()).toHaveLength(0);
+        expect(deletions()).toEqual([]);
+
+        server.account.current = "1";
+        await view.submit();
+        expect(sentIds(approvals()[0])).toEqual(["file-1", "file-2"]);
+    });
+
+    it("does not move a lost approval to another account", async () => {
+        server.account.current = "1";
+        const view = mount([pdf("หนึ่ง")]);
+        server.script.push(commit, "lost");
+        await view.submit();
+        server.account.current = "2";
+        await view.submit();
+        expect(view.result.current.recovery.unresolved?.phase).toBe("account_mismatch");
+        expect(server.stored.size).toBe(2);
+        expect(deletions()).toEqual([]);
+    });
+
+    it("cleans up only in the name of the account that uploaded", async () => {
+        const view = mount([pdf("หนึ่ง")]);
+        server.script.push(commit, () => json({}, 500, "IDEMPOTENCY_FAILED"));
+        await view.submit();
+        view.rerender({ attachmentFiles: [], detail: "ก", user: "2" });
+        await view.submit();
+        expect(deletions()).toEqual([]);
+        view.rerender({ attachmentFiles: [], detail: "ก", user: "1" });
+        await view.submit();
+        expect(server.attempts.filter(({ method }) => method === "DELETE").map(({ expectedUserId }) => expectedUserId)).toEqual(["1"]);
+    });
+
+    it("warns a reopened form about attachments of an interrupted preparation", async () => {
+        const first = mount([pdf("หนึ่ง"), pdf("สอง")]);
+        server.script.push(commit, () => json({ error: "ไฟล์ใหญ่เกินไป" }, 400));
+        await first.submit();
+        first.unmount();
+        const second = mount([pdf("หนึ่ง")]);
+        await second.submit();
+        expect(second.result.current.recovery.unresolved?.phase).toBe("preparation_unverified");
+        expect(uploads()).toHaveLength(2);
+        act(() => second.result.current.recovery.onStartNew());
+        await second.submit();
+        expect(approvals()).toHaveLength(1);
+    });
+
+    it("does not warn when no attachment was stored", async () => {
+        const first = mount([pdf("หนึ่ง")]);
+        server.script.push(() => json({ error: "ไฟล์ใหญ่เกินไป" }, 400));
+        await first.submit();
+        first.unmount();
+        await mount([pdf("หนึ่ง")]).submit();
+        expect(approvals()).toHaveLength(1);
+    });
+
+    it("stops uploading, sending and deleting once another form replaced it", async () => {
+        const first = mount([pdf("หนึ่ง"), pdf("สอง")]);
+        let release = (): void => undefined;
+        server.script.push((attempt) => new Promise((resolve) => {
+            release = () => resolve(commit(attempt));
+        }));
+        let running: Promise<void> = Promise.resolve();
+        act(() => {
+            running = first.result.current.handleApprovalSubmit(event);
+        });
+        await waitFor(() => expect(uploads()).toHaveLength(1));
+
+        const second = mount([pdf("ใหม่")]);
+        await second.submit();
+        expect(second.result.current.recovery.unresolved?.phase).toBe("preparation_unverified");
+        act(() => second.result.current.recovery.onStartNew());
+        await second.submit();
+        expect(approvals()).toHaveLength(1);
+
+        await act(async () => {
+            release();
+            await running;
+        });
+        expect(uploads()).toHaveLength(2);
+        expect(approvals()).toHaveLength(1);
+        expect(deletions()).toEqual([]);
+    });
 });
