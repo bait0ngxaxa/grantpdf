@@ -128,6 +128,7 @@ interface ReviewProjectReportParams {
     projectId: number;
     reportId: number;
     status: ReportReviewStatus;
+    /** Omitted keeps the stored note, blank text clears it. */
     adminNote?: string;
     reviewedBy: number;
     audit: ReportAuditContext;
@@ -168,7 +169,14 @@ async function reviewPendingReport(
             projectId,
             status: REPORT_STATUS.PENDING_REVIEW,
         },
-        data: { status, adminNote, reviewedBy, reviewedAt },
+        data: {
+            status,
+            // Prisma skips undefined, so clearing needs an explicit null.
+            adminNote:
+                adminNote === undefined ? undefined : adminNote.trim() || null,
+            reviewedBy,
+            reviewedAt,
+        },
     });
     if (updateResult.count !== 1) {
         throw new Error("PROJECT_REPORT_ALREADY_REVIEWED");

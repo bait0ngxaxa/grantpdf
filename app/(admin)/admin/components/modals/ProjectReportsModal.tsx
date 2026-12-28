@@ -176,6 +176,7 @@ function ProjectReportsPanel({
                                 }
                                 isDownloading={isDownloading}
                                 isUpdating={updatingReportId === report.id}
+                                isReviewLocked={updatingReportId !== null}
                                 onAdminNoteChange={changeAdminNote}
                                 onDownload={downloadReport}
                                 onUpdate={(reportId, status) =>

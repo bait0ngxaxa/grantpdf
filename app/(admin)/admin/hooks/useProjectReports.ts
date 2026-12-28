@@ -143,6 +143,7 @@ export function useProjectReports(
         // still announced, but with the project it belongs to.
         const describe = (message: string): string =>
             isOpenRef.current ? message : `โครงการ ${projectName}: ${message}`;
+        let isSaved = false;
         try {
             const response = await fetch(API_ROUTES.ADMIN_REPORTS, {
                 method: "PATCH",
@@ -151,7 +152,8 @@ export function useProjectReports(
                     projectId,
                     reportId,
                     status,
-                    adminNote: adminNotes[reportId] || undefined,
+                    // Omitted keeps the stored note, an empty text clears it.
+                    adminNote: adminNotes[reportId],
                 }),
             });
             if (!response.ok) {
@@ -159,6 +161,7 @@ export function useProjectReports(
             }
 
             // The review is committed from here on, whatever happens next.
+            isSaved = true;
             const data: unknown = await response.json().catch(() => null);
             const saved: unknown =
                 typeof data === "object" && data !== null && "report" in data
@@ -184,12 +187,6 @@ export function useProjectReports(
                 }
             }
             toast.success(describe(REVIEW_SUCCESS));
-            await fetchProjects().catch((error: unknown) => {
-                console.error("Failed to refresh projects:", error);
-                toast.warning("บันทึกแล้ว แต่โหลดรายการล่าสุดไม่สำเร็จ", {
-                    description: "กรุณารีเฟรชหน้าเพื่อดูข้อมูลล่าสุด",
-                });
-            });
         } catch (error: unknown) {
             const refused = error instanceof ApiRequestError;
             // Another admin may have finished this review already.
@@ -200,6 +197,15 @@ export function useProjectReports(
             isReviewingRef.current = false;
             setUpdatingReportId(null);
         }
+
+        // The next review does not have to wait for the dashboard.
+        if (!isSaved) return;
+        await fetchProjects().catch((error: unknown) => {
+            console.error("Failed to refresh projects:", error);
+            toast.warning("บันทึกแล้ว แต่โหลดรายการล่าสุดไม่สำเร็จ", {
+                description: "กรุณารีเฟรชหน้าเพื่อดูข้อมูลล่าสุด",
+            });
+        });
     };
 
     const changeAdminNote = (reportId: string, value: string): void => {

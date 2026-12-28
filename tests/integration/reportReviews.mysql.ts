@@ -32,7 +32,7 @@ beforeEach(async () => {
     ).id;
 });
 
-async function report(userId: number, data: { status?: string; reviewedAt?: Date; reviewedBy?: number } = {}): Promise<number> {
+async function report(userId: number, data: { status?: string; adminNote?: string; reviewedAt?: Date; reviewedBy?: number } = {}): Promise<number> {
     const file = await prisma.userFile.create({
         data: { userId, projectId, originalFileName: "r.pdf", storagePath: `storage/reports/${randomUUID()}`, fileExtension: "pdf" },
     });
@@ -151,6 +151,33 @@ it("notifies a real review even after an older event left the report pending", a
     expect(state.events).toHaveLength(2);
     expect(recipientsOf(state.events[1])).toEqual([a, b, c]);
     expect(state.audits[0].details).toMatchObject({ previousReviewedBy: a });
+});
+
+it.each([
+    ["keeps", undefined, "กรุณาแก้ไขเอกสารแนบ"],
+    ["clears", "", null],
+    ["clears", "  \n ", null],
+    ["replaces", " ข้อความใหม่ ", "ข้อความใหม่"],
+])("%s the stored note when %j is sent", async (_effect, adminNote, stored) => {
+    const reportId = await report(b, {
+        adminNote: "กรุณาแก้ไขเอกสารแนบ",
+        reviewedAt: new Date("2026-01-01T00:00:00Z"),
+        reviewedBy: a,
+    });
+    const result = await updateProjectReportStatusWithAudit({
+        projectId,
+        reportId,
+        status: APPROVED,
+        adminNote,
+        reviewedBy: admin,
+        audit: { actorUserId: String(admin) },
+    });
+    expect(result.adminNote).toBe(stored ?? undefined);
+    expect((await projectState(projectId)).reports[0]).toMatchObject({
+        status: APPROVED,
+        adminNote: stored,
+        reviewedBy: admin,
+    });
 });
 
 it("resolves recipients from current access, not from the submitter", async () => {

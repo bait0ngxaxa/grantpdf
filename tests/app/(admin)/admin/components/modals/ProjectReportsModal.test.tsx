@@ -271,6 +271,57 @@ describe("ProjectReportsModal reviews", () => {
         expect(patches()).toHaveLength(1);
     });
 
+    it.each([
+        ["cleared", "", ""],
+        ["replaced", "ข้อความใหม่", "ข้อความใหม่"],
+        ["left alone", null, undefined],
+    ])("sends a stored note that was %s", async (_case, typed, sent) => {
+        const { show } = openModal();
+        await (await show("7041")).answer(200, {
+            reports: [makeReport("918", "7041", { adminNote: "กรุณาแก้ไขเอกสารแนบ" })],
+        });
+        const note = screen.getByRole("textbox");
+        expect(note).toHaveValue("กรุณาแก้ไขเอกสารแนบ");
+        if (typed !== null) fireEvent.change(note, { target: { value: typed } });
+        approve();
+        expect(patches()[0].body?.adminNote).toBe(sent);
+    });
+
+    it("locks every review button while one review is being sent", async () => {
+        const { show } = openModal();
+        const rows = [makeReport("918", "7041"), makeReport("919", "7041")];
+        await (await show("7041")).answer(200, { reports: rows });
+        const buttons = () => screen.getAllByRole("button", { name: /^(อนุมัติ|ให้แก้ไข)$/ });
+        const notes = () => screen.getAllByRole("textbox");
+        fireEvent.click(buttons()[0]);
+
+        expect(buttons()).toHaveLength(4);
+        buttons().forEach((button) => expect(button).toBeDisabled());
+        // Only the note that was sent is locked. Only its row shows progress.
+        expect(notes()[0]).toBeDisabled();
+        expect(notes()[1]).toBeEnabled();
+        expect(document.querySelectorAll("li .animate-spin")).toHaveLength(1);
+
+        await patches()[0].answer(500, { error: "ล้มเหลว" });
+        [...buttons(), ...notes()].forEach((control) => expect(control).toBeEnabled());
+    });
+
+    it("accepts the next review while the project list is still refreshing", async () => {
+        const { show } = openModal();
+        await (await show("7041")).answer(200, {
+            reports: [makeReport("918", "7041"), makeReport("919", "7041")],
+        });
+        mocks.fetchProjects.mockReturnValue(new Promise(() => undefined));
+        fireEvent.click(screen.getAllByRole("button", { name: "อนุมัติ" })[0]);
+        await patches()[0].answer(200, {
+            report: makeReport("918", "7041", { status: REPORT_STATUS.APPROVED }),
+        });
+        expect(mocks.fetchProjects).toHaveBeenCalledOnce();
+        expect(refreshButton()).toBeEnabled();
+        approve();
+        expect(patches().map(({ body }) => body?.reportId)).toEqual(["918", "919"]);
+    });
+
     it("refreshes after a refusal in the same opening and keeps unsent notes", async () => {
         const { show } = openModal();
         const rows = [makeReport("918", "7041"), makeReport("919", "7041")];

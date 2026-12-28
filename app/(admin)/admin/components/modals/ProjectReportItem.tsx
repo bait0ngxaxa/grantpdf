@@ -21,7 +21,10 @@ interface ProjectReportItemProps {
     sequence: number;
     adminNote: string;
     isDownloading: boolean;
+    /** This report is the one being sent. */
     isUpdating: boolean;
+    /** Some report is being sent. Reviews are sent one at a time. */
+    isReviewLocked: boolean;
     onAdminNoteChange: (reportId: string, value: string) => void;
     onDownload: (fileId: string) => void;
     onUpdate: (reportId: string, status: ReportReviewStatus) => void;
@@ -33,6 +36,7 @@ export const ProjectReportItem: React.FC<ProjectReportItemProps> = ({
     adminNote,
     isDownloading,
     isUpdating,
+    isReviewLocked,
     onAdminNoteChange,
     onDownload,
     onUpdate,
@@ -142,18 +146,19 @@ export const ProjectReportItem: React.FC<ProjectReportItemProps> = ({
                         </label>
                         <textarea
                             value={adminNote}
+                            disabled={isUpdating}
                             maxLength={PROJECT_REPORT_NOTE_MAX_LENGTH}
                             onChange={(event) =>
                                 onAdminNoteChange(report.id, event.target.value)
                             }
                             placeholder="ระบุเหตุผลหรือคำแนะนำก่อนอนุมัติ/ให้แก้ไข"
-                            className="mt-2 h-20 w-full resize-none rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-700 outline-none transition-colors focus:border-orange-500 focus:ring-4 focus:ring-orange-500/10 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
+                            className="mt-2 h-20 w-full resize-none rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-700 outline-none transition-colors focus:border-orange-500 focus:ring-4 focus:ring-orange-500/10 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
                         />
                         <div className="mt-2 flex flex-wrap gap-2">
                             <Button
                                 type="button"
                                 size="sm"
-                                disabled={isUpdating}
+                                disabled={isReviewLocked}
                                 onClick={() =>
                                     onUpdate(report.id, REPORT_STATUS.APPROVED)
                                 }
@@ -170,7 +175,7 @@ export const ProjectReportItem: React.FC<ProjectReportItemProps> = ({
                                 type="button"
                                 size="sm"
                                 variant="outline"
-                                disabled={isUpdating}
+                                disabled={isReviewLocked}
                                 onClick={() =>
                                     onUpdate(
                                         report.id,
