@@ -11,9 +11,10 @@ import {
 } from "./operationOutcome";
 import {
     clearPendingMarkerIfOwned,
-    holdPendingMarker,
     ownsPendingMarker,
     readPendingMarker,
+    renewPendingMarkerIfOwned,
+    reservePendingMarker,
     type PendingMarker,
 } from "./pendingOperationMarker";
 
@@ -146,7 +147,9 @@ export function useLogicalOperation<T>({
             body: FormData,
         ): Promise<OperationResult<T>> => {
             const { key, token } = operation;
-            if (!holdPendingMarker(id, token, "sending")) return showOther();
+            if (!renewPendingMarkerIfOwned(id, token, "sending")) {
+                return showOther();
+            }
             let result: OperationResult<T>;
             try {
                 const response = await send(
@@ -274,9 +277,10 @@ export function useLogicalOperation<T>({
                 };
                 const stage = request.prepareBody ? "preparing" : "sending";
                 // No await may come before this line on the path to it.
-                if (!holdPendingMarker(id, operation.token, stage)) {
-                    return showOther();
-                }
+                const holdScope = pending
+                    ? renewPendingMarkerIfOwned
+                    : reservePendingMarker;
+                if (!holdScope(id, operation.token, stage)) return showOther();
                 operations.current.set(id, operation);
                 const body = await prepare(operation, request);
                 if (!body) return showOther();
@@ -304,15 +308,19 @@ export function useLogicalOperation<T>({
     const startNew = useCallback((): void => {
         if (running.current.has(id)) return;
         const marker = readPendingMarker(id);
-        if (marker) {
-            const isShown =
-                marker.operationToken === operations.current.get(id)?.token ||
-                isSameMarker(shownMarkers.current.get(id), marker);
-            if (!isShown) {
-                showOther();
-                return;
-            }
-            clearPendingMarkerIfOwned(id, marker.operationToken);
+        const ownToken = operations.current.get(id)?.token;
+        const shown = shownMarkers.current.get(id);
+        if (
+            marker &&
+            marker.operationToken !== ownToken &&
+            !isSameMarker(shown, marker)
+        ) {
+            showOther();
+            return;
+        }
+        // Also when they have expired, or their owner could still continue.
+        for (const token of [ownToken, shown?.operationToken]) {
+            if (token) clearPendingMarkerIfOwned(id, token);
         }
         operations.current.delete(id);
         shownMarkers.current.delete(id);

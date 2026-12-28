@@ -65,6 +65,14 @@ function delay(decide: (attempt: Attempt) => Response = (attempt) => server.comm
     return gate;
 }
 
+function blockStorage(...methods: ("getItem" | "setItem" | "removeItem")[]): void {
+    for (const method of methods) {
+        vi.spyOn(Storage.prototype, method).mockImplementation(() => {
+            throw new DOMException("denied", "SecurityError");
+        });
+    }
+}
+
 beforeEach(() => {
     window.sessionStorage.clear();
     vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -255,11 +263,7 @@ describe("markers from elsewhere", () => {
     });
 
     it("protects a remounted form, without locking it, when storage is blocked", async () => {
-        for (const method of ["getItem", "setItem", "removeItem"] as const) {
-            vi.spyOn(Storage.prototype, method).mockImplementation(() => {
-                throw new DOMException("denied", "SecurityError");
-            });
-        }
+        blockStorage("getItem", "setItem", "removeItem");
         const first = mount();
         server.script.push("lost");
         await submit(first);
@@ -269,6 +273,33 @@ describe("markers from elsewhere", () => {
         startNew(second);
         expect(await submit(second)).toMatchObject({ phase: "completed" });
         expect(await submit(second)).toMatchObject({ phase: "completed" });
+    });
+});
+
+describe("storage that fails after the marker was written", () => {
+    it.each([[["getItem"]], [["getItem", "setItem", "removeItem"]]] as const)("still warns a remounted form (%j)", async (methods) => {
+        const first = mount();
+        server.script.push("lost");
+        await submit(first);
+        first.unmount();
+        blockStorage(...methods);
+        const second = mount();
+        expect(await submit(second)).toMatchObject({ phase: "unverified" });
+        expect(server.stored.size).toBe(1);
+        startNew(second);
+        expect(await submit(second)).toMatchObject({ phase: "completed" });
+        expect(await submit(second)).toMatchObject({ phase: "completed" });
+    });
+
+    it("does not stop the operation that is running", async () => {
+        const view = mount({ send: sendUploadRequest });
+        server.script.push(() => {
+            blockStorage("getItem");
+            return new Response(null, { status: 502 });
+        });
+        expect(await submit(view)).toMatchObject({ phase: "completed" });
+        expect(server.attempts).toHaveLength(2);
+        expect(await submit(mount())).toMatchObject({ phase: "completed" });
     });
 });
 
@@ -310,6 +341,111 @@ describe("late results of a replaced operation", () => {
         expect(await act(() => first.result.current.retry())).toMatchObject({ phase: "unverified" });
         expect(server.attempts).toHaveLength(attempts);
         expect(marker()).toBe(held);
+    });
+
+    /** A fails without being stored. The user then gives it up in another form. */
+    async function giveUp(send = sendDocumentRequest as typeof sendUploadRequest) {
+        const first = mount({ send });
+        server.script.push(() => json({}, 503, "STORAGE_COMMIT_UNKNOWN"));
+        expect(await submit(first)).toMatchObject({ phase: "unknown" });
+        const second = mount();
+        expect(await submit(second)).toMatchObject({ phase: "unverified" });
+        startNew(second);
+        return { first, second };
+    }
+    const again = [
+        ["retry", (view: View) => act(() => view.result.current.retry())],
+        ["submit", (view: View) => submit(view)],
+    ] as const;
+
+    it.each(again)("cannot come back by %s after its replacement completed", async (_name, resend) => {
+        const { first, second } = await giveUp();
+        expect(await submit(second)).toMatchObject({ phase: "completed" });
+        expect(marker()).toBeNull();
+        for (let index = 0; index < 2; index += 1) {
+            expect(await resend(first)).toMatchObject({ phase: "unverified" });
+        }
+        expect(server.attempts).toHaveLength(2);
+        expect(server.stored.size).toBe(1);
+        expect(marker()).toBeNull();
+
+        // Only a deliberate new operation, under a new key, may follow.
+        startNew(first);
+        expect(await submit(first)).toMatchObject({ phase: "completed" });
+        expect(new Set(server.keys()).size).toBe(3);
+    });
+
+    it.each(again)("cannot come back by %s after its replacement failed", async (_name, resend) => {
+        const { first, second } = await giveUp();
+        server.script.push(() => json({ error: "ข้อมูลไม่ถูกต้อง" }, 400));
+        expect(await submit(second)).toMatchObject({ phase: "failed" });
+        expect(await resend(first)).toMatchObject({ phase: "unverified" });
+        expect(server.attempts).toHaveLength(2);
+    });
+
+    it.each(again)("cannot come back by %s once given up, even before a replacement starts", async (_name, resend) => {
+        const { first } = await giveUp();
+        expect(await resend(first)).toMatchObject({ phase: "unverified" });
+        expect(server.attempts).toHaveLength(1);
+    });
+
+    it("cannot resume a failed preparation after its replacement completed", async () => {
+        const first = mount();
+        const failing = { prepareBody: () => Promise.reject(new Error("PREPARE")), preparationMayHaveStored: () => true };
+        await expect(submit(first, failing)).rejects.toThrow("PREPARE");
+        const second = mount();
+        await submit(second);
+        startNew(second);
+        await submit(second);
+        const prepareBody = vi.fn(async () => form());
+        expect(await submit(first, { prepareBody })).toMatchObject({ phase: "unverified" });
+        expect(prepareBody).not.toHaveBeenCalled();
+        expect(server.stored.size).toBe(1);
+    });
+
+    it.each([false, true])("cannot come back when storage fails later (%s)", async (fails) => {
+        const { first, second } = await giveUp();
+        if (fails) blockStorage("getItem", "setItem", "removeItem");
+        expect(await submit(second)).toMatchObject({ phase: "completed" });
+        expect(await act(() => first.result.current.retry())).toMatchObject({ phase: "unverified" });
+        expect(server.stored.size).toBe(1);
+    });
+
+    describe("after a day", () => {
+        beforeEach(() => vi.useFakeTimers({ toFake: ["Date"] }));
+        afterEach(() => vi.useRealTimers());
+        const wait = () => vi.setSystemTime(Date.now() + 86_400_001);
+
+        it("may still be checked under its own key while nothing replaced it", async () => {
+            const view = mount();
+            server.script.push("lost");
+            await submit(view);
+            wait();
+            expect(await act(() => view.result.current.retry())).toMatchObject({ phase: "completed", replayed: true });
+            expect(server.stored.size).toBe(1);
+        });
+
+        it("cannot come back when another operation took the expired scope", async () => {
+            const first = mount();
+            server.script.push(() => json({}, 503, "STORAGE_COMMIT_UNKNOWN"));
+            await submit(first);
+            wait();
+            expect(await submit(mount())).toMatchObject({ phase: "completed" });
+            expect(await act(() => first.result.current.retry())).toMatchObject({ phase: "unverified" });
+            expect(server.stored.size).toBe(1);
+        });
+
+        it("cannot come back when its warning was dismissed after it expired", async () => {
+            const first = mount();
+            server.script.push(() => json({}, 503, "STORAGE_COMMIT_UNKNOWN"));
+            await submit(first);
+            const second = mount();
+            await submit(second);
+            wait();
+            startNew(second);
+            expect(await act(() => first.result.current.retry())).toMatchObject({ phase: "unverified" });
+            expect(server.attempts).toHaveLength(1);
+        });
     });
 
     it("cannot dismiss the newer operation before showing it", async () => {

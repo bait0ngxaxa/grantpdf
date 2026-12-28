@@ -21,31 +21,46 @@ export interface PendingMarker {
 }
 
 /**
- * Values that the browser refused to store or remove, at most one per scope.
- * null stands for a marker that could not be removed.
+ * What this page last knew about a scope, so that storage which stops working
+ * is not mistaken for a scope that nobody holds. At most one small entry per
+ * scope, removed once the scope is released in storage too.
  */
-const refusedWrites = new Map<string, string | null>();
+interface PageRecord {
+    raw: string | null;
+    /** False when storage refused this value, so what it holds is older. */
+    isStored: boolean;
+}
+const pageRecords = new Map<string, PageRecord>();
 
 function readRaw(id: string): string | null {
-    const refused = refusedWrites.get(id);
-    if (refused !== undefined) return refused;
+    const known = pageRecords.get(id);
+    if (known && !known.isStored) return known.raw;
+    let raw: string | null;
     try {
-        return window.sessionStorage.getItem(PREFIX + id);
+        raw = window.sessionStorage.getItem(PREFIX + id);
     } catch {
-        return null;
+        // Unreadable is not the same as absent.
+        return known?.raw ?? null;
     }
+    // Readable storage decides: this tab may have changed it on another page.
+    if (raw === null) pageRecords.delete(id);
+    else pageRecords.set(id, { raw, isStored: true });
+    return raw;
 }
 
-function writeRaw(id: string, value: string | null): void {
-    refusedWrites.set(id, value);
+function writeRaw(id: string, raw: string | null): void {
+    pageRecords.set(id, { raw, isStored: false });
     try {
         const storage = window.sessionStorage;
-        if (value === null) storage.removeItem(PREFIX + id);
-        else storage.setItem(PREFIX + id, value);
-        if (storage.getItem(PREFIX + id) === value) refusedWrites.delete(id);
+        if (raw === null) storage.removeItem(PREFIX + id);
+        else storage.setItem(PREFIX + id, raw);
+        if (storage.getItem(PREFIX + id) !== raw) return;
     } catch {
-        // Blocked or full storage. The value above lasts until a page reload.
+        // Blocked or full storage. The record lasts until a page reload.
+        return;
     }
+    if (raw === null) pageRecords.delete(id);
+    else pageRecords.set(id, { raw, isStored: true });
 }
 
 function parseMarker(raw: string): PendingMarker | null {
@@ -77,29 +92,28 @@ function parseMarker(raw: string): PendingMarker | null {
         : null;
 }
 
-/** Drops a marker that has expired or cannot be read. */
-export function readPendingMarker(id: string): PendingMarker | null {
+function readMarker(id: string): PendingMarker | null {
     const raw = readRaw(id);
-    if (raw === null) return null;
-    const marker = parseMarker(raw);
-    const age = marker ? Date.now() - marker.createdAt : -1;
-    if (marker && age >= 0 && age < MAX_AGE_MS) return marker;
-    writeRaw(id, null);
-    return null;
+    return raw === null ? null : parseMarker(raw);
 }
 
+/** Null when the scope is free, also because its marker expired or is damaged. */
+export function readPendingMarker(id: string): PendingMarker | null {
+    const marker = readMarker(id);
+    if (!marker) return null;
+    const age = Date.now() - marker.createdAt;
+    return age >= 0 && age < MAX_AGE_MS ? marker : null;
+}
+
+/**
+ * Expiry only lets others take the scope. Until one does, or the user gives the
+ * operation up, it still belongs to its owner.
+ */
 export function ownsPendingMarker(id: string, token: string): boolean {
-    return readPendingMarker(id)?.operationToken === token;
+    return readMarker(id)?.operationToken === token;
 }
 
-/** Takes a free scope or renews one's own marker. False when another holds it. */
-export function holdPendingMarker(
-    id: string,
-    token: string,
-    stage: PendingStage,
-): boolean {
-    const marker = readPendingMarker(id);
-    if (marker && marker.operationToken !== token) return false;
+function writeMarker(id: string, token: string, stage: PendingStage): void {
     writeRaw(
         id,
         JSON.stringify({
@@ -109,6 +123,30 @@ export function holdPendingMarker(
             createdAt: Date.now(),
         }),
     );
+}
+
+/** Takes a free scope for an operation that has never held one. */
+export function reservePendingMarker(
+    id: string,
+    token: string,
+    stage: PendingStage,
+): boolean {
+    if (readPendingMarker(id)) return false;
+    writeMarker(id, token, stage);
+    return true;
+}
+
+/**
+ * Continues an operation that already held the scope. A missing marker means
+ * that it was given up or replaced, so it must never take the scope again.
+ */
+export function renewPendingMarkerIfOwned(
+    id: string,
+    token: string,
+    stage: PendingStage,
+): boolean {
+    if (!ownsPendingMarker(id, token)) return false;
+    writeMarker(id, token, stage);
     return true;
 }
 
