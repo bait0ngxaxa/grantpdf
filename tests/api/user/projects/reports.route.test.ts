@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type * as Responses from "@/lib/api/responses";
 import { NextResponse, type NextRequest } from "next/server";
 
 const events: string[] = [];
@@ -38,7 +39,9 @@ vi.mock("@/lib/api/body", () => ({
     getFirstValidationMessage: vi.fn(),
 }));
 
-vi.mock("@/lib/api/responses", () => ({
+vi.mock("@/lib/api/responses", async (importOriginal) => ({
+    withIdempotencyOutcome: (await importOriginal<typeof Responses>())
+        .withIdempotencyOutcome,
     publicErrorResponse: vi.fn(() =>
         NextResponse.json({ error: "error" }, { status: 500 }),
     ),
@@ -293,6 +296,9 @@ describe("project reports POST route resource guards", () => {
         });
 
         expect(response.status).toBe(500);
+        expect(response.headers.get("Idempotency-Outcome")).toBe(
+            "IDEMPOTENCY_FAILED",
+        );
         expect(arrayBufferSpy).not.toHaveBeenCalled();
         expect(mockedStreamFileToPath).toHaveBeenCalledWith(
             file,

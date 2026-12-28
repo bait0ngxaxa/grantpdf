@@ -77,6 +77,7 @@ import {
     startDocumentIdempotency,
     completeDocumentIdempotency,
     failDocumentIdempotency,
+    markDocumentIdempotencyRecoveryRequired,
 } from "@/lib/services/documentIdempotencyService";
 import {
     handleApprovalGeneration,
@@ -84,6 +85,7 @@ import {
     handleTorGeneration,
 } from "@/lib/document/handlers";
 import { createDocumentRequestHash } from "@/lib/services/documentRequestFingerprint";
+import { StorageCommitUnknown } from "@/lib/services/filePersistence";
 
 const mockedAuth = vi.mocked(auth);
 const mockedStartDocumentIdempotency = vi.mocked(startDocumentIdempotency);
@@ -325,6 +327,72 @@ describe("document generate route idempotency", () => {
         expect(response.status).toBe(409);
         expect(typeof body.error).toBe("string");
         expect(mockedHandleTorGeneration).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["in_progress", 409, "IDEMPOTENCY_IN_PROGRESS"],
+        ["payload_mismatch", 409, "IDEMPOTENCY_PAYLOAD_MISMATCH"],
+        ["failed", 409, "IDEMPOTENCY_FAILED"],
+        ["recovery_required", 503, "IDEMPOTENCY_RECOVERY_REQUIRED"],
+    ] as const)("identifies %s without internal details", async (type, status, code) => {
+        mockedStartDocumentIdempotency.mockResolvedValue({ type } as never);
+        const response = await POST(buildRequest("idem-key-code"), {
+            params: buildParams("tor"),
+        });
+        const body = await response.json();
+        expect(response.status).toBe(status);
+        expect(response.headers.get("Idempotency-Outcome")).toBe(code);
+        expect(body).toEqual({
+            error: expect.any(String),
+            code,
+            ...(type === "recovery_required" ? { recoveryRequired: true } : {}),
+        });
+    });
+
+    it.each([
+        ["handler refusal", "IDEMPOTENCY_FAILED"],
+        ["rolled back error", "IDEMPOTENCY_FAILED"],
+        ["lost lease", "STORAGE_COMMIT_UNKNOWN"],
+        ["unknown commit", "STORAGE_COMMIT_UNKNOWN"],
+        ["error after commit", "STORAGE_COMMIT_UNKNOWN"],
+    ])("reports the outcome of a %s", async (kind, code) => {
+        mockedHandleTorGeneration.mockImplementation(async (_form, _user, idempotency) => {
+            if (kind === "handler refusal") {
+                return Response.json({ error: "refused" }, { status: 400 });
+            }
+            if (kind === "unknown commit") throw new StorageCommitUnknown("UNKNOWN");
+            if (kind === "error after commit") {
+                await idempotency?.complete({} as never, 1, { success: true });
+            }
+            throw new Error("generate_failed");
+        });
+        if (kind === "lost lease") {
+            mockedFailDocumentIdempotency.mockRejectedValue(new Error("IDEMPOTENCY_LEASE_LOST"));
+            vi.mocked(markDocumentIdempotencyRecoveryRequired).mockResolvedValue(undefined);
+        }
+        const response = await POST(buildRequest("idem-key-outcome"), {
+            params: buildParams("tor"),
+        });
+        expect(response.ok).toBe(false);
+        expect(response.headers.get("Idempotency-Outcome")).toBe(code);
+    });
+
+    it("refuses a form opened by another account before using its key", async () => {
+        const request = buildRequest("idem-key-account");
+        const formData = await request.formData();
+        formData.set("userId", "2");
+        vi.spyOn(request, "formData").mockResolvedValue(formData);
+        const response = await POST(request, { params: buildParams("tor") });
+        expect(response.status).toBe(403);
+        expect(mockedStartDocumentIdempotency).not.toHaveBeenCalled();
+    });
+
+    it("sends no outcome when the request is refused before the key is used", async () => {
+        const response = await POST(buildRequest("idem-key-invalid", "{"), {
+            params: buildParams("tor"),
+        });
+        expect(response.status).toBe(400);
+        expect(response.headers.get("Idempotency-Outcome")).toBeNull();
     });
 
     it("returns 409 when same key is marked failed", async () => {

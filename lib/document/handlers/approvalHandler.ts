@@ -23,7 +23,10 @@ import {
     removeCopiedAttachmentFiles,
     type CopiedAttachmentFiles,
 } from "@/lib/document/attachmentStorage";
-import { FILE_DELETION_STATUS } from "@/lib/shared/constants";
+import {
+    ATTACHMENT_UNAVAILABLE_CODE,
+    FILE_DELETION_STATUS,
+} from "@/lib/shared/constants";
 import PizZip from "pizzip";
 import Docxtemplater from "docxtemplater";
 import { getFullPathFromStoragePath } from "@/lib/server/storage";
@@ -130,7 +133,10 @@ async function resolveOwnedAttachmentFiles(
     const fileById = new Map(files.map((file) => [file.id, file]));
     if (attachmentFileIds.some((id) => !fileById.has(id))) {
         return NextResponse.json(
-            { error: "ไม่พบไฟล์แนบหรือคุณไม่มีสิทธิ์ใช้ไฟล์แนบนี้" },
+            {
+                error: "ไม่พบไฟล์แนบหรือคุณไม่มีสิทธิ์ใช้ไฟล์แนบนี้",
+                code: ATTACHMENT_UNAVAILABLE_CODE,
+            },
             { status: 403 },
         );
     }
@@ -155,7 +161,10 @@ async function resolveOwnedAttachmentFiles(
         }),
     ).catch(() =>
         NextResponse.json(
-            { error: "ไม่พบไฟล์แนบในระบบจัดเก็บไฟล์" },
+            {
+                error: "ไม่พบไฟล์แนบในระบบจัดเก็บไฟล์",
+                code: ATTACHMENT_UNAVAILABLE_CODE,
+            },
             { status: 404 },
         ),
     );
@@ -419,7 +428,11 @@ export async function handleApprovalGeneration(
                         AND deletion_status = ${FILE_DELETION_STATUS.ACTIVE}
                         ORDER BY id FOR UPDATE`;
                     if (sources.length !== new Set(attachmentFileIds).size) {
-                        throw publicApiError(409, "ไฟล์แนบไม่พร้อมใช้งาน กรุณาเลือกใหม่");
+                        throw publicApiError(
+                            409,
+                            "ไฟล์แนบไม่พร้อมใช้งาน กรุณาเลือกใหม่",
+                            ATTACHMENT_UNAVAILABLE_CODE,
+                        );
                     }
                     const inserted = await tx.attachmentFile.createMany({
                         data: copiedAttachments.files.map(

@@ -5,7 +5,12 @@ import {
     startDocumentIdempotency,
     type DocumentType as IdempotentDocumentType,
 } from "@/lib/services/documentIdempotencyService";
-import { IDEMPOTENCY_MESSAGES } from "@/lib/shared/constants";
+import {
+    IDEMPOTENCY_CODES,
+    IDEMPOTENCY_HEADERS,
+    IDEMPOTENCY_MESSAGES,
+} from "@/lib/shared/constants";
+import { idempotencyErrorResponse } from "@/lib/api/responses";
 
 type StartUploadIdempotencyResult =
     | { type: "started"; recordId: bigint; leaseToken: string }
@@ -40,12 +45,13 @@ export async function startUploadIdempotency(
     if (result.type === "payload_mismatch") {
         return {
             type: "response",
-            response: NextResponse.json(
+            response: idempotencyErrorResponse(
+                IDEMPOTENCY_CODES.PAYLOAD_MISMATCH,
+                409,
                 {
                     error:
                         "Idempotency-Key นี้ถูกใช้กับข้อมูลอัปโหลดอื่นแล้ว กรุณาใช้ key ใหม่",
                 },
-                { status: 409 },
             ),
         };
     }
@@ -55,6 +61,7 @@ export async function startUploadIdempotency(
             type: "response",
             response: NextResponse.json(result.replay.responseBody, {
                 status: result.replay.statusCode,
+                headers: { [IDEMPOTENCY_HEADERS.REPLAYED]: "true" },
             }),
         };
     }
@@ -62,21 +69,25 @@ export async function startUploadIdempotency(
     if (result.type === "recovery_required") {
         return {
             type: "response",
-            response: NextResponse.json(
+            response: idempotencyErrorResponse(
+                IDEMPOTENCY_CODES.RECOVERY_REQUIRED,
+                503,
                 {
                     error: "คำขอนี้สร้างผลลัพธ์แล้วและอยู่ระหว่างการกู้คืน กรุณาติดต่อผู้ดูแลระบบ",
                     recoveryRequired: true,
                 },
-                { status: 503 },
             ),
         };
     }
 
     return {
         type: "response",
-        response: NextResponse.json(
+        response: idempotencyErrorResponse(
+            result.type === "failed"
+                ? IDEMPOTENCY_CODES.FAILED
+                : IDEMPOTENCY_CODES.IN_PROGRESS,
+            409,
             { error: "คำขออัปโหลดนี้กำลังดำเนินการหรือไม่สามารถลองซ้ำด้วย key เดิมได้" },
-            { status: 409 },
         ),
     };
 }

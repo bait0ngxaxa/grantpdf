@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import ExcelJS from "exceljs";
+import PizZip from "pizzip";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { prisma } from "@/lib/server/db";
 import { getCurrentBuddhistYear } from "@/lib/document/handlers/contractNumber";
@@ -11,6 +12,7 @@ import { createDocumentRequestHash } from "@/lib/services/documentRequestFingerp
 import { PUT } from "@/app/api/(user)/projects/[id]/route";
 import { POST as createProjectRoute } from "@/app/api/(user)/projects/route";
 import { POST as generateRoute } from "@/app/api/(document)/generate/[type]/route";
+import { injectFaults, waitForStatement } from "./support";
 import { testDatabase } from "./target";
 
 testDatabase(process.env);
@@ -60,6 +62,7 @@ afterEach(async () => {
         await prisma.contractCounter.update({ where: { id }, data: { currentNumber } });
     }
     await rm(join(root, "documents"), { recursive: true, force: true });
+    await rm(join(root, "attachments"), { recursive: true, force: true });
     await rm(join(root, "tmp"), { recursive: true, force: true });
 });
 afterAll(async () => {
@@ -461,4 +464,156 @@ it("keeps committed data when the commit outcome is unknown, then replays it", a
     expect(before.files).toHaveLength(1);
     expect((await generate("summary", fields, key)).headers.get("Idempotent-Replayed")).toBe("true");
     expect(await state()).toEqual(before);
+});
+
+/** Commits the next transaction, then reports a lost connection to the caller. */
+function loseCommitResponse(): void {
+    const run = prisma.$transaction.bind(prisma);
+    vi.spyOn(prisma, "$transaction").mockImplementationOnce(async (operation: Parameters<typeof run>[0]) => {
+        await run(operation);
+        throw new Error("CONNECTION_LOST");
+    });
+}
+const outcome = (result: { headers: Headers }): string | null => result.headers.get("Idempotency-Outcome");
+/** Contract numbers printed in the stored documents, not only the counter. */
+async function printedNumbers(): Promise<string[]> {
+    const names = await files();
+    const texts = await Promise.all(names.map(async (name) =>
+        new PizZip(await readFile(join(root, "documents", name))).file("word/document.xml")?.asText() ?? ""));
+    return texts.map((text) => /ABS \d+\/\d{4}/.exec(text)?.[0] ?? "missing").sort();
+}
+const contractFields = () => ({ projectName: "สัญญา", programId: String(programId) });
+
+it.each(TYPES)("replays a committed %s document whose response was lost", async (type) => {
+    const key = randomUUID();
+    const fields = { projectName: "ผลหาย", programId: String(programId) };
+    loseCommitResponse();
+    const lost = await generate(type, fields, key);
+    expect([lost.status, outcome(lost)]).toEqual([503, "STORAGE_COMMIT_UNKNOWN"]);
+    const before = await state();
+    expect(before).toMatchObject({ stored: 1, completed: 1 });
+
+    const replay = await generate(type, fields, key);
+    expect(replay.headers.get("Idempotent-Replayed")).toBe("true");
+    const { id } = await prisma.userFile.findFirstOrThrow({ where: { userId: owner } });
+    expect(JSON.parse(replay.text)).toMatchObject({ success: true, fileId: String(id) });
+    const changed = await generate(type, { ...fields, fileName: "อื่น" }, key);
+    expect([changed.status, outcome(changed)]).toEqual([409, "IDEMPOTENCY_PAYLOAD_MISMATCH"]);
+    expect(await state()).toEqual(before);
+});
+
+it("gives independent contracts with identical content their own numbers", async () => {
+    const year = getCurrentBuddhistYear();
+    const results = await Promise.all([generate("contract", contractFields()), generate("contract", contractFields())]);
+    expect(results.map(({ status }) => status)).toEqual([200, 200]);
+    expect(await printedNumbers()).toEqual([`ABS 01/${year}`, `ABS 02/${year}`]);
+    expect(await state()).toMatchObject({ contracts: [{ currentNumber: 3 }], stored: 2, completed: 2 });
+});
+
+it("allocates one number while requests with the same key overlap", async () => {
+    const { id } = await project("สัญญา");
+    const fields = { projectId: String(id), projectName: "สัญญา" };
+    const key = randomUUID();
+    const running: ReturnType<typeof generate>[] = [];
+    await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM Project WHERE id = ${id} FOR UPDATE`;
+        running.push(generate("contract", fields, key));
+        await waitForStatement("Project", "FOR UPDATE");
+        // The key check waits here for the owner row that the first request locked.
+        running.push(generate("contract", fields, key));
+        await waitForStatement("INSERT", "document_idempotency");
+    }, { timeout: 15_000 });
+    const [first, second] = await Promise.all(running);
+    expect([first.status, second.status]).toEqual([200, 200]);
+    expect([first, second].map(({ headers }) => headers.get("Idempotent-Replayed"))).toEqual([null, "true"]);
+    expect(JSON.parse(second.text)).toEqual(JSON.parse(first.text));
+    expect(await printedNumbers()).toEqual([`ABS 01/${getCurrentBuddhistYear()}`]);
+    expect(await state()).toMatchObject({ contracts: [{ currentNumber: 2 }], stored: 1, completed: 1 });
+});
+
+it("refuses a retry while the original request still renders", async () => {
+    const key = randomUUID();
+    const fields = { projectName: "กำลังทำ", programId: String(programId) };
+    beforePersistence(async () => {
+        const retry = await generate("summary", fields, key);
+        expect([retry.status, outcome(retry)]).toEqual([409, "IDEMPOTENCY_IN_PROGRESS"]);
+    });
+    expect((await generate("summary", fields, key)).status).toBe(200);
+    expect(await state()).toMatchObject({ stored: 1, completed: 1 });
+});
+
+it.each([
+    ["before the file record", "userFile.create", false],
+    ["after the file record", "userFile.create", true],
+    ["during completion", "documentIdempotency.updateMany", false],
+] as const)("returns the contract number when persistence fails %s", async (_name, call, runFirst) => {
+    injectFaults({
+        [call]: async (run, args) => {
+            if (runFirst) await run(args);
+            throw new Error("INJECTED");
+        },
+    });
+    const key = randomUUID();
+    const failed = await expectRejectedWithoutChange(500, () => generate("contract", contractFields(), key));
+    expect(outcome(failed)).toBe("IDEMPOTENCY_FAILED");
+    vi.mocked(prisma.$transaction).mockRestore();
+    const repeated = await expectRejectedWithoutChange(409, () => generate("contract", contractFields(), key));
+    expect(outcome(repeated)).toBe("IDEMPOTENCY_FAILED");
+    expect((await generate("contract", contractFields())).status).toBe(200);
+    expect(await printedNumbers()).toEqual([`ABS 01/${getCurrentBuddhistYear()}`]);
+});
+
+it("replays the original contract after the Bangkok year changes", async () => {
+    const counts = () => prisma.contractCounter.findMany({
+        where: { contractType: "ABS", buddhistYear: { in: [2579, 2580] } },
+        orderBy: { buddhistYear: "asc" }, select: { buddhistYear: true, currentNumber: true },
+    });
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2036-12-31T16:59:59Z") });
+    try {
+        const key = randomUUID();
+        loseCommitResponse();
+        expect((await generate("contract", contractFields(), key)).status).toBe(503);
+        vi.setSystemTime(new Date("2036-12-31T17:00:01Z"));
+        expect((await generate("contract", contractFields(), key)).headers.get("Idempotent-Replayed")).toBe("true");
+        expect(await counts()).toEqual([{ buddhistYear: 2579, currentNumber: 2 }]);
+        expect((await generate("contract", contractFields())).status).toBe(200);
+        expect(await counts()).toEqual([{ buddhistYear: 2579, currentNumber: 2 }, { buddhistYear: 2580, currentNumber: 2 }]);
+        expect(await printedNumbers()).toEqual(["ABS 01/2579", "ABS 01/2580"]);
+    } finally {
+        vi.useRealTimers();
+    }
+});
+
+it("replays an approval without copying or charging its attachments again", async () => {
+    const { id: projectId } = await project("โครงการเอ");
+    await mkdir(join(root, "attachments"), { recursive: true });
+    const attachmentIds: number[] = [];
+    for (const text of ["หนึ่ง", "สอง"]) {
+        const name = randomUUID();
+        await writeFile(join(root, "attachments", name), text);
+        const file = await prisma.userFile.create({
+            data: { userId: owner, projectId, fileSize: big("15"), originalFileName: "ชื่อเดียวกัน.pdf", fileExtension: "pdf", storagePath: `storage/attachments/${name}` },
+        });
+        attachmentIds.push(file.id);
+    }
+    const fields = {
+        projectId: String(projectId), projectName: "โครงการเอ",
+        attachments: JSON.stringify(["หนึ่ง", "สอง"]), attachmentFileIds: JSON.stringify(attachmentIds),
+    };
+    const copies = async () => [
+        await prisma.attachmentFile.count({ where: { userFile: { userId: owner } } }),
+        (await readdir(join(root, "attachments"))).length,
+    ];
+    const key = randomUUID();
+    loseCommitResponse();
+    expect((await generate("approval", fields, key)).status).toBe(503);
+    const before = [await state(), await copies()];
+    expect(before[1]).toEqual([2, 4]);
+    expect((await generate("approval", fields, key)).headers.get("Idempotent-Replayed")).toBe("true");
+    expect([await state(), await copies()]).toEqual(before);
+    expect(await prisma.userFile.count({ where: { id: { in: attachmentIds }, deletionStatus: "active" } })).toBe(2);
+
+    await prisma.userFile.update({ where: { id: attachmentIds[1] }, data: { deletionStatus: "deleted" } });
+    const missing = await generate("approval", fields);
+    expect([missing.status, outcome(missing), JSON.parse(missing.text).code]).toEqual([403, "IDEMPOTENCY_FAILED", "ATTACHMENT_UNAVAILABLE"]);
 });

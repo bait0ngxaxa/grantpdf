@@ -1,4 +1,8 @@
 import { NextResponse } from "next/server";
+import {
+    IDEMPOTENCY_HEADERS,
+    type IdempotencyCode,
+} from "@/lib/shared/constants/idempotency";
 import { isPublicApiError, toPublicApiError } from "@/lib/shared/http/apiError";
 
 interface RateLimitedResponseInput {
@@ -64,6 +68,28 @@ export function publicErrorResponse(
         },
         { status: mappedError.status },
     );
+}
+
+/** Refuses a request because of the recorded state of its idempotency key. */
+export function idempotencyErrorResponse(
+    code: IdempotencyCode,
+    status: number,
+    body: { error: string; recoveryRequired?: true },
+    headers?: HeadersInit,
+): NextResponse {
+    return withIdempotencyOutcome(
+        NextResponse.json({ ...body, code }, { status, headers }),
+        code,
+    );
+}
+
+/** Adds the outcome without touching a body that older clients already read. */
+export function withIdempotencyOutcome<T extends Response>(
+    response: T,
+    code: IdempotencyCode,
+): T {
+    response.headers.set(IDEMPOTENCY_HEADERS.OUTCOME, code);
+    return response;
 }
 
 /** Expected refusals keep their message. Anything else is logged, not exposed. */
