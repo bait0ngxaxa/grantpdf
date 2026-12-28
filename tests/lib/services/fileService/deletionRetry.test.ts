@@ -78,6 +78,14 @@ describe("file deletion retry scheduling", () => {
         expect(mocks.updateMany).not.toHaveBeenCalled();
     });
 
+    it("protects a newer retention schedule even if the delayed worker returns after expiry", async () => {
+        mocks.findFirst.mockResolvedValue({
+            deletionAttempts: 1, deletionLastError: "V1:RETENTION", deletionNextAttemptAt: new Date(200),
+        });
+        expect(await scheduleFileDeletionRetry(11, Error("late"), () => new Date(300), new Date(100))).toBe(false);
+        expect(mocks.updateMany).not.toHaveBeenCalled();
+    });
+
     it("does not schedule a file that is no longer deleting", async () => {
         mocks.findFirst.mockResolvedValue(null);
 

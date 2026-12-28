@@ -161,7 +161,8 @@ describe("purgeDeletedUsers shared-project safety", () => {
         expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(7, expect.any(Date));
         expect(mocks.reconcileDeletingFiles).toHaveBeenCalledWith({
             userId: 7,
-            now: expect.any(Date),
+            // Production must not freeze reconciliation to the purge cutoff.
+            now: undefined,
             limit: 500,
         });
         expect(mocks.userDeleteMany).toHaveBeenCalledOnce();

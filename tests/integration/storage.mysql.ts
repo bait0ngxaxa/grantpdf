@@ -1,3 +1,5 @@
+import * as storage from "@/lib/services/fileService/deletionStorage";
+import { softDeleteUser } from "@/lib/services/userService/softDelete";
 import { stageFile } from "@/lib/server/storage/ownedFile";
 import { scheduleFileDeletionRetry } from "@/lib/services/fileService/deletionRetry";
 import { randomUUID } from "node:crypto";
@@ -420,4 +422,90 @@ it("publishes, reserves and deletes a real single-link document", async () => {
     expect(await markFileDeleted(id, userId)).toBe(true);
     expect(await balance(userId)).toBe(BigInt(0));
     await expect(readFile(published.path)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+const selected = new Date("2030-01-01T00:00:00.000Z");
+const concurrentDelete = new Date("2030-01-01T00:00:00.001Z");
+const deadline = new Date("2030-01-31T00:00:00.001Z");
+
+async function admittedCandidate(age: number) {
+    const userId = await user(6);
+    const f = await file(userId, null, 6, await content(6));
+    expect(await markFileDeleting(f.id, userId)).toBeTruthy();
+    await prisma.userFile.update({ where: { id: f.id }, data: {
+        updated_at: new Date(Date.UTC(2000, 0, 1) - age),
+    } });
+    return f;
+}
+
+it.each(["lock", "earlier candidate", "after unlink"])("recovers concurrent soft deletion during %s", async phase => {
+    const first = phase === "earlier candidate" ? await admittedCandidate(900000) : null;
+    const f = await admittedCandidate(600000);
+    const { userId, id } = f;
+    const row = () => prisma.userFile.findUniqueOrThrow({ where: { id } });
+    let current = selected;
+    const clock = vi.fn(() => current);
+    const run = () => reconcileDeletingFiles({ userId: first ? undefined : userId, limit: 2, now: selected, clock });
+    const remove = storage.removeStoredFilePaths;
+    const spy = vi.spyOn(storage, "removeStoredFilePaths");
+    try {
+        if (phase === "lock") {
+            const { worker } = await prisma.$transaction(async tx => {
+                await tx.$queryRaw`SELECT id FROM User WHERE id = ${userId} FOR UPDATE`;
+                const worker = run();
+                // PROCESSLIST exposes our own sessions. Wait for the other connection's locking read.
+                await vi.waitFor(async () => {
+                    const rows = await tx.$queryRaw<{ waiting: bigint }[]>`
+                        SELECT COUNT(*) AS waiting FROM information_schema.PROCESSLIST
+                        WHERE ID <> CONNECTION_ID() AND INFO LIKE '%FROM User WHERE id%FOR UPDATE%'`;
+                    expect(Number(rows[0].waiting)).toBeGreaterThan(0);
+                }, { timeout: 2500 });
+                expect(clock).not.toHaveBeenCalled();
+                current = concurrentDelete;
+                vi.setSystemTime(current);
+                await softDeleteUser(tx, userId, null);
+                return { worker };
+            });
+            expect(await worker).toEqual({ scanned: 1, completed: 0, failed: 0 });
+            expect(spy).not.toHaveBeenCalled();
+        } else {
+            spy.mockImplementationOnce(async candidate => {
+                await remove(candidate);
+                current = concurrentDelete;
+                vi.setSystemTime(current);
+                await prisma.$transaction(tx => softDeleteUser(tx, userId, null));
+            });
+            expect(await run()).toEqual({ scanned: first ? 2 : 1, completed: first ? 1 : 0, failed: 0 });
+            expect(spy).toHaveBeenCalledOnce();
+            if (first) {
+                expect(await balance(first.userId)).toBe(BigInt(0));
+                await expect(readFile(join(root, first.storagePath))).rejects.toMatchObject({ code: "ENOENT" });
+            }
+        }
+        expect(clock).toHaveReturnedWith(concurrentDelete);
+    } finally {
+        spy.mockRestore();
+        vi.useRealTimers();
+    }
+    expect(await prisma.user.findUniqueOrThrow({ where: { id: userId } })).toMatchObject({
+        status: "deleted", deletedAt: concurrentDelete, purgeAfter: deadline,
+    });
+    expect(await scheduleFileDeletionRetry(id, Error("late"), selected)).toBe(false);
+    const resume = (time: Date) => reconcileDeletingFiles({ userId, now: time });
+    expect((await resume(new Date(deadline.getTime() - 1))).scanned).toBe(0);
+    expect(await row()).toMatchObject({
+        deletionStatus: "deleting", deletionLastError: "V1:RETENTION",
+        deletionAttempts: 0, deletionNextAttemptAt: deadline,
+    });
+    expect(await balance(userId)).toBe(BigInt(6));
+    const path = join(root, f.storagePath);
+    if (phase === "after unlink") await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
+    else expect(await readFile(path)).toEqual(Buffer.alloc(6, 37));
+    expect((await resume(deadline)).completed).toBe(1);
+    expect((await resume(new Date(deadline.getTime() + 1))).scanned).toBe(0);
+    expect((await row()).deletionStatus).toBe("deleted");
+    expect(await balance(userId)).toBe(BigInt(0));
+    await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await purgeDeletedUsers({ now: deadline })).purged).toBe(1);
+    expect(await prisma.user.findUnique({ where: { id: userId } })).toBeNull();
 });

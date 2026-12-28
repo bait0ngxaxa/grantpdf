@@ -155,6 +155,7 @@ describe("file deletion reconciliation", () => {
             12,
             expect.objectContaining({ code: "EACCES" }),
             new Date("2026-07-20T01:00:00.000Z"),
+            new Date("2026-07-20T01:00:00.000Z"),
         );
     });
 
@@ -204,6 +205,7 @@ describe("file deletion reconciliation", () => {
         expect(mocks.scheduleFileDeletionRetry).toHaveBeenCalledWith(
             14,
             expect.any(Error),
+            new Date("2026-07-20T01:00:00.000Z"),
             new Date("2026-07-20T01:00:00.000Z"),
         );
     });

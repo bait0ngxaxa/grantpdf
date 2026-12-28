@@ -148,6 +148,20 @@ describe("user-docs [id] route DELETE", () => {
         expect(mockedMarkFileDeleted).toHaveBeenCalledWith(11, 1);
     });
 
+    it("returns a conflict without scheduling over retention after unlink", async () => {
+        mockedGetFileForDeletion.mockResolvedValue({
+            id: "11", userId: "1", originalFileName: "doc.pdf", storagePath: "storage/documents/doc.pdf",
+        } as never);
+        mockedMarkFileDeleted.mockResolvedValueOnce(null);
+        const response = await DELETE(new Request("http://localhost/api/user-docs/11", {
+            method: "DELETE",
+        }) as never, { params: buildParams("11") });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({ error: "เลื่อนการลบเอกสารจนกว่าจะครบระยะเวลาเก็บรักษาบัญชี" });
+        expect(mockedRemoveStoredFilePaths).toHaveBeenCalledOnce();
+        expect(mockedScheduleFileDeletionRetry).not.toHaveBeenCalled();
+    });
+
     it("keeps the db record when physical file deletion fails", async () => {
         mockedGetFileForDeletion.mockResolvedValue({
             id: "11",

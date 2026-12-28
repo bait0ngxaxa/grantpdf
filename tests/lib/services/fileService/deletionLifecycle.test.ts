@@ -55,7 +55,7 @@ describe("file deletion lifecycle", () => {
             aggregate: vi.fn().mockResolvedValue({ _sum: { fileSize: null }, _min: { fileSize: null } }),
         },
         user: {
-            updateMany: mockedUserUpdateMany, findFirst: vi.fn().mockResolvedValue({ status: "active", deletedAt: null }),
+            updateMany: mockedUserUpdateMany, findFirst: vi.fn().mockResolvedValue({ status: "active", deletedAt: null, purgeAfter: null }),
             findUniqueOrThrow: vi.fn().mockResolvedValue({ storageUsedBytes: BigInt(0) }),
         },
     };
@@ -84,11 +84,45 @@ describe("file deletion lifecycle", () => {
         expect(mockedUserUpdateMany).not.toHaveBeenCalled();
     });
 
+    it.each(["V1:ADMITTED", "V1:RETRY"])("preserves %s across a 1ms clock difference at both boundaries", async marker => {
+        const cutoff = new Date("2030-01-01T00:00:00.000Z");
+        const deletedAt = new Date("2030-01-01T00:00:00.001Z");
+        const purgeAfter = new Date("2030-01-31T00:00:00.001Z");
+        mockedFindFirst.mockResolvedValue({ ...file, deletionStatus: "deleting", deletionLastError: marker,
+            deletionAttempts: marker === "V1:RETRY" ? 1 : 0, deletionNextAttemptAt: marker === "V1:RETRY" ? cutoff : null } as never);
+        for (const decide of [loadAdmittedFile, markFileDeleted]) {
+            const locks = tx.$queryRaw.mock.calls.length;
+            const clock = vi.fn(() => {
+                expect(tx.$queryRaw).toHaveBeenCalledTimes(locks + 2);
+                return deletedAt;
+            });
+            tx.user.findFirst.mockResolvedValueOnce({ status: "deleted", deletedAt, purgeAfter });
+            expect(await decide(11, 7, clock)).toBeNull();
+            expect(clock).toHaveBeenCalledOnce();
+            expect(mockedUpdateMany).toHaveBeenLastCalledWith(expect.objectContaining({
+                data: { deletionLastError: "V1:RETENTION", deletionNextAttemptAt: purgeAfter },
+            }));
+        }
+        expect(mockedUpdateMany).toHaveBeenCalledTimes(2);
+        expect(mockedUserUpdateMany).not.toHaveBeenCalled();
+    });
+
+    it("defers an ordered future pair under clock skew without granting deletion", async () => {
+        tx.user.findFirst.mockResolvedValueOnce({ status: "deleted", deletedAt: new Date(2), purgeAfter: new Date(5) });
+        expect(await markFileDeleted(11, 7, new Date(1))).toBeNull();
+        expect(mockedUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
+            data: { deletionLastError: "V1:RETENTION", deletionNextAttemptAt: new Date(5) },
+        }));
+        expect(mockedUserUpdateMany).not.toHaveBeenCalled();
+    });
+
     it.each([
+        { status: "deleted", deletedAt: new Date(NaN), purgeAfter: new Date(5) },
         { status: "deleted", deletedAt: null, purgeAfter: new Date(5) },
         { status: "deleted", deletedAt: new Date(1), purgeAfter: null },
         { status: "deleted", deletedAt: new Date(2), purgeAfter: new Date(1) },
         { status: "deleted", deletedAt: new Date(1), purgeAfter: new Date(NaN) },
+        { status: "active", deletedAt: null, purgeAfter: new Date(5) },
         { status: "unknown", deletedAt: null, purgeAfter: null },
     ])("blocks malformed lifecycle %j", async lifecycle => {
         tx.user.findFirst.mockResolvedValueOnce(lifecycle);
