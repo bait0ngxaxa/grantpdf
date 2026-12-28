@@ -106,7 +106,8 @@ it("runs under the production isolation level", async () => {
 });
 
 describe("concurrent legitimate refreshes", () => {
-    it.each([2, 5])("creates one successor for %i overlapping requests", async (count) => {
+    // Two more connections hold the lock and poll. A two-core CI runner pools five.
+    it.each([2, 3])("creates one successor for %i overlapping requests", async (count) => {
         const results = await overlapOnSession(Array.from({ length: count }, () => () => rotate()));
         expect(statuses(results)).toEqual(["rotated", ...Array(count - 1).fill("stale")]);
         const rows = await family();
