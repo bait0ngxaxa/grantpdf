@@ -1,4 +1,4 @@
-import { DeletionBlocked, REVIEW } from "./deletionState";
+import { deletionTime, DeletionBlocked, REVIEW } from "./deletionState";
 import { prisma } from "@/lib/server/db";
 import { FILE_DELETION_STATUS } from "@/lib/shared/constants";
 import { loadAdmittedFile, markFileDeleted } from "./admission";
@@ -10,7 +10,9 @@ const DEFAULT_BATCH_LIMIT = 100;
 const MAX_BATCH_LIMIT = 500;
 
 export interface FileDeletionReconciliationOptions {
+    // now freezes time unless clock supplies advancing decisions after selection.
     now?: Date;
+    clock?: () => Date;
     staleAfterMs?: number;
     limit?: number;
     userId?: number;
@@ -74,7 +76,8 @@ async function findDeletingFiles(
 export async function reconcileDeletingFiles(
     options: FileDeletionReconciliationOptions = {},
 ): Promise<FileDeletionReconciliationResult> {
-    const now = options.now ?? new Date();
+    const now = deletionTime(options.now ?? options.clock);
+    const clock = options.clock ?? options.now;
     const cutoff = getStaleCutoff(now, options.staleAfterMs);
     const candidates = await findDeletingFiles(
         now,
@@ -87,10 +90,12 @@ export async function reconcileDeletingFiles(
 
     for (const candidate of candidates) {
         try {
-            const file = await loadAdmittedFile(candidate.id, candidate.userId, now);
+            const file = await loadAdmittedFile(candidate.id, candidate.userId, clock);
             if (!file) continue;
             await removeStoredFilePaths(file);
-            if (await markFileDeleted(candidate.id, candidate.userId, now)) {
+            const result = await markFileDeleted(candidate.id, candidate.userId, clock);
+            if (result === null) continue;
+            if (result) {
                 completed += 1;
             } else {
                 failed += 1;
@@ -100,6 +105,7 @@ export async function reconcileDeletingFiles(
             await scheduleFileDeletionRetry(
                 candidate.id,
                 error,
+                clock,
                 now,
             ).catch(() => {
                 console.error("Failed to schedule file deletion retry:", {

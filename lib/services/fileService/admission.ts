@@ -1,4 +1,4 @@
-import { ADMITTED, RETRY, RETENTION, admitted, DeletionBlocked } from "./deletionState";
+import { deletionTime, type DeletionClock, ADMITTED, RETRY, RETENTION, admitted, DeletionBlocked } from "./deletionState";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
 import { FILE_DELETION_STATUS as State, USER_LIFECYCLE_STATUS as User } from "@/lib/shared/constants";
@@ -130,10 +130,11 @@ export async function markUserFilesDeleting(userId: number, now: Date): Promise<
 // Runs under the quota owner's lock. Deferral is a guarded scheduling change,
 // never a failed attempt or an authorization to skip the next validation.
 async function lifecycleAllowsDeletion(
-    tx: Prisma.TransactionClient, file: Candidate, now: Date,
-): Promise<boolean> {
+    tx: Prisma.TransactionClient, file: Candidate, clock?: DeletionClock,
+): Promise<boolean | null> {
+    const now = deletionTime(clock);
     if (!admitted(file.deletionLastError)) throw new DeletionBlocked("UNVERIFIED_ADMISSION");
-    if (file.deletionNextAttemptAt && file.deletionNextAttemptAt > now) return false;
+    if (file.deletionNextAttemptAt && file.deletionNextAttemptAt > now) return file.deletionLastError === RETENTION ? null : false;
     const account = await tx.user.findFirst({
         where: { id: file.userId, OR: [
             { status: User.ACTIVE, deletedAt: null },
@@ -142,11 +143,13 @@ async function lifecycleAllowsDeletion(
         ] },
         select: { status: true, deletedAt: true, purgeAfter: true },
     });
-    if (account?.status === User.ACTIVE && account.deletedAt === null) return true;
+    if (account?.status === User.ACTIVE && account.deletedAt === null && account.purgeAfter === null) return true;
     if (account?.status !== User.DELETED || !account.deletedAt || !account.purgeAfter ||
-        !(account.deletedAt <= now && account.deletedAt <= account.purgeAfter)) {
+        !(account.deletedAt <= account.purgeAfter)) {
         throw new DeletionBlocked("USER_STATE_OR_RELATIONSHIP");
     }
+    // An ordered future pair may reflect clock skew. Only defer in that case.
+    // Expiry implies deletedAt <= purgeAfter <= now and passed the relationship filter.
     if (account.purgeAfter <= now) return true;
     const changed = await tx.userFile.updateMany({
         where: {
@@ -157,7 +160,7 @@ async function lifecycleAllowsDeletion(
         data: { deletionLastError: RETENTION, deletionNextAttemptAt: account.purgeAfter },
     });
     if (changed.count !== 1) throw new Error("DELETION_SCHEDULE_CHANGED");
-    return false;
+    return null;
 }
 
 // Retry scheduling updates only UserFile. Lock it after User and before
@@ -167,22 +170,26 @@ async function lockDeletion(tx: Prisma.TransactionClient, userId: number, id: nu
     await tx.$queryRaw`SELECT id FROM UserFile WHERE id = ${id} AND userId = ${userId} FOR UPDATE`;
 }
 
-export async function loadAdmittedFile(id: number, userId: number, now: Date): Promise<Candidate | null> {
+export async function loadAdmittedFile(id: number, userId: number, clock?: DeletionClock): Promise<Candidate | null> {
     return prisma.$transaction(async tx => {
         await lockDeletion(tx, userId, id);
         const file = await tx.userFile.findFirst({ where: { id, userId, deletionStatus: State.DELETING }, select });
-        if (!file || !(await lifecycleAllowsDeletion(tx, file, now))) return null;
+        if (!file || !(await lifecycleAllowsDeletion(tx, file, clock))) return null;
         await validate(tx, userId, [file]);
         return file;
     });
 }
 
-export async function markFileDeleted(id: number, userId: number, now = new Date()): Promise<boolean> {
+// null means retention was confirmed under lock. false means stale or missing work.
+export async function markFileDeleted(id: number, userId: number, clock?: DeletionClock): Promise<boolean | null> {
     const deleted = await prisma.$transaction(async tx => {
         await lockDeletion(tx, userId, id);
         const where = { id, userId, deletionStatus: State.DELETING, deletionLastError: { in: [ADMITTED, RETRY, RETENTION] } };
         const file = await tx.userFile.findFirst({ where, select });
-        if (!file || !(await lifecycleAllowsDeletion(tx, file, now))) return false;
+        if (!file) return false;
+        const now = deletionTime(clock);
+        const allowed = await lifecycleAllowsDeletion(tx, file, now);
+        if (!allowed) return allowed;
         const reservedBytes = charge(file);
         const result = await tx.userFile.updateMany({
             where: {

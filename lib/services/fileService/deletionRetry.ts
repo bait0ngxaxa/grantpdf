@@ -1,4 +1,4 @@
-import { DeletionBlocked, REVIEW, RETRY, admitted } from "./deletionState";
+import { deletionTime, type DeletionClock, DeletionBlocked, REVIEW, RETRY, admitted } from "./deletionState";
 import { prisma } from "@/lib/server/db";
 import { FILE_DELETION_STATUS } from "@/lib/shared/constants";
 
@@ -16,7 +16,8 @@ function getRetryDelayMs(completedAttempts: number): number {
 export async function scheduleFileDeletionRetry(
     id: number,
     error: unknown,
-    now: Date = new Date(),
+    clock?: DeletionClock,
+    selectedAt?: Date,
 ): Promise<boolean> {
     return prisma.$transaction(async (tx) => {
         const file = await tx.userFile.findFirst({
@@ -26,8 +27,11 @@ export async function scheduleFileDeletionRetry(
             },
             select: { deletionAttempts: true, deletionLastError: true, deletionNextAttemptAt: true },
         });
+        const now = deletionTime(clock);
+        // A late failure cannot supersede a schedule newer than its batch.
+        const cutoff = selectedAt && selectedAt < now ? selectedAt : now;
         if (!file || file.deletionLastError?.startsWith(REVIEW) ||
-            (file.deletionNextAttemptAt && file.deletionNextAttemptAt > now)) return false;
+            (file.deletionNextAttemptAt && file.deletionNextAttemptAt > cutoff)) return false;
 
         const blocked = error instanceof DeletionBlocked;
         const nextAttemptAt = blocked ? null : new Date(
@@ -39,7 +43,7 @@ export async function scheduleFileDeletionRetry(
                 deletionStatus: FILE_DELETION_STATUS.DELETING,
                 deletionAttempts: file.deletionAttempts,
                 deletionLastError: file.deletionLastError,
-                OR: [{ deletionNextAttemptAt: null }, { deletionNextAttemptAt: { lte: now } }],
+                OR: [{ deletionNextAttemptAt: null }, { deletionNextAttemptAt: { lte: cutoff } }],
             },
             data: {
                 deletionAttempts: { increment: 1 },

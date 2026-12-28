@@ -135,6 +135,7 @@ function logSharedProjectBlocker(
 
 async function purgeOneUser(
     userId: number,
+    frozenTime: Date | undefined,
     now: Date,
 ): Promise<UserPurgeOutcome> {
     const blockers = await findUserPurgeBlockers(userId);
@@ -154,7 +155,7 @@ async function purgeOneUser(
     }
     await reconcileDeletingFiles({
         userId,
-        now,
+        now: frozenTime,
         limit: PURGE_FILE_BATCH_LIMIT,
     });
 
@@ -183,7 +184,7 @@ export async function purgeDeletedUsers(
 
     for (const user of users) {
         try {
-            const outcome = await purgeOneUser(user.id, now);
+            const outcome = await purgeOneUser(user.id, options.now, now);
             if (outcome === USER_PURGE_OUTCOME.PURGED) {
                 purgedUserIds.push(user.id);
             } else if (

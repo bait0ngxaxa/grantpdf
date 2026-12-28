@@ -60,7 +60,14 @@ export async function DELETE(
 
         try {
             await removeStoredFilePaths(markedForDeletion);
-            if (!(await markFileDeleted(docId, guard.userId))) {
+            const finalized = await markFileDeleted(docId, guard.userId);
+            if (finalized === null) {
+                return NextResponse.json(
+                    { error: "เลื่อนการลบเอกสารจนกว่าจะครบระยะเวลาเก็บรักษาบัญชี" },
+                    { status: 409 },
+                );
+            }
+            if (!finalized) {
                 throw new DeletionBlocked("FINAL_STATE_CHANGED");
             }
         } catch (error: unknown) {

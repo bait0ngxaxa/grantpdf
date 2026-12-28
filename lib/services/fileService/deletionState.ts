@@ -9,3 +9,11 @@ export function admitted(marker: string | null): boolean {
 }
 
 export class DeletionBlocked extends Error {}
+
+export type DeletionClock = Date | (() => Date);
+
+export function deletionTime(clock?: DeletionClock): Date {
+    const time = typeof clock === "function" ? clock() : clock ?? new Date();
+    if (!Number.isFinite(time.getTime())) throw new Error("INVALID_DELETION_CLOCK");
+    return time;
+}
