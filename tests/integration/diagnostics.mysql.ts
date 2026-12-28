@@ -516,10 +516,10 @@ it("D05 projects safe categories and matches worker selection on the same rows",
             ["v1:admitted", 0, null, past],
         ];
         await db.userFile.createMany({
-            data: rows.map(([deletionLastError, deletionAttempts, deletionNextAttemptAt, updated_at], i) => ({
+            data: rows.map(([deletionLastError, deletionAttempts, deletionNextAttemptAt, updated_at]) => ({
                 userId: account.id, originalFileName: "private-fixture", fileExtension: "pdf",
-                // Deliberately unsupported location prevents any filesystem operations.
-                storagePath: "unsupported/private-fixture-" + i, deletionStatus: "deleting",
+                // A valid shared path blocks unlink while preserving D08 coverage.
+                storagePath: "documents/private-fixture-shared", fileSize: 1, deletionStatus: "deleting",
                 deletionLastError, deletionAttempts, deletionNextAttemptAt, updated_at,
             })),
         });

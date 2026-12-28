@@ -160,9 +160,16 @@ async function lifecycleAllowsDeletion(
     return false;
 }
 
+// Retry scheduling updates only UserFile. Lock it after User and before
+// establishing a consistent snapshot so a competing schedule is visible.
+async function lockDeletion(tx: Prisma.TransactionClient, userId: number, id: number): Promise<void> {
+    await lockStorageUser(tx, userId);
+    await tx.$queryRaw`SELECT id FROM UserFile WHERE id = ${id} AND userId = ${userId} FOR UPDATE`;
+}
+
 export async function loadAdmittedFile(id: number, userId: number, now: Date): Promise<Candidate | null> {
     return prisma.$transaction(async tx => {
-        await lockStorageUser(tx, userId);
+        await lockDeletion(tx, userId, id);
         const file = await tx.userFile.findFirst({ where: { id, userId, deletionStatus: State.DELETING }, select });
         if (!file || !(await lifecycleAllowsDeletion(tx, file, now))) return null;
         await validate(tx, userId, [file]);
@@ -172,7 +179,7 @@ export async function loadAdmittedFile(id: number, userId: number, now: Date): P
 
 export async function markFileDeleted(id: number, userId: number, now = new Date()): Promise<boolean> {
     const deleted = await prisma.$transaction(async tx => {
-        await lockStorageUser(tx, userId);
+        await lockDeletion(tx, userId, id);
         const where = { id, userId, deletionStatus: State.DELETING, deletionLastError: { in: [ADMITTED, RETRY, RETENTION] } };
         const file = await tx.userFile.findFirst({ where, select });
         if (!file || !(await lifecycleAllowsDeletion(tx, file, now))) return false;
