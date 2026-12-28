@@ -14,6 +14,7 @@ import {
 } from "@/lib/services/notificationEventService";
 import type { Prisma } from "@prisma/client";
 import {
+    assertActiveAdmin,
     findProjectUserIds,
     getProjectAudience,
     lockProject,
@@ -123,6 +124,8 @@ export async function createProjectReportWithFile({
 }
 
 interface ReviewProjectReportParams {
+    /** The project the reviewer was looking at. Never derived from the report. */
+    projectId: number;
     reportId: number;
     status: ReportReviewStatus;
     adminNote?: string;
@@ -137,21 +140,34 @@ interface ReviewedReport {
 
 async function reviewPendingReport(
     tx: Prisma.TransactionClient,
-    { reportId, status, adminNote, reviewedBy, audit }: ReviewProjectReportParams,
-    projectId: number,
+    {
+        projectId,
+        reportId,
+        status,
+        adminNote,
+        reviewedBy,
+        audit,
+    }: ReviewProjectReportParams,
     hintedUserIds: readonly number[],
 ): Promise<ReviewedReport> {
     const users = await lockProjectUsers(tx, [reviewedBy, ...hintedUserIds]);
+    assertActiveAdmin(users, reviewedBy);
     const project = await lockProject(tx, projectId);
+    if (!project) throw reportNotFound();
+    // A report of another project matches no row and reads as not found.
     const [before] = await tx.$queryRaw<ReportReviewState[]>`
         SELECT status, reviewedAt, reviewedBy FROM ProjectReport
         WHERE id = ${reportId} AND projectId = ${projectId} FOR UPDATE`;
-    if (!project || !before) throw reportNotFound();
+    if (!before) throw reportNotFound();
     const recipientUserIds = getProjectAudience(project, users);
 
     const reviewedAt = new Date();
     const updateResult = await tx.projectReport.updateMany({
-        where: { id: reportId, status: REPORT_STATUS.PENDING_REVIEW },
+        where: {
+            id: reportId,
+            projectId,
+            status: REPORT_STATUS.PENDING_REVIEW,
+        },
         data: { status, adminNote, reviewedBy, reviewedAt },
     });
     if (updateResult.count !== 1) {
@@ -199,18 +215,11 @@ export async function updateProjectReportStatusWithAudit(
         );
     }
 
-    const target = await prisma.projectReport.findUnique({
-        where: { id: params.reportId },
-        select: { projectId: true },
-    });
-    if (!target) throw reportNotFound();
-
     for (let attempt = 1; attempt <= REVIEW_LOCK_ATTEMPTS; attempt += 1) {
-        const hintedUserIds = await findProjectUserIds(target.projectId);
-        if (!hintedUserIds) throw reportNotFound();
+        const hintedUserIds = await findProjectUserIds(params.projectId);
         try {
             const reviewed = await prisma.$transaction((tx) =>
-                reviewPendingReport(tx, params, target.projectId, hintedUserIds),
+                reviewPendingReport(tx, params, hintedUserIds),
             );
             await invalidateDashboardStats(reviewed.affectedUserIds).catch(
                 (error: unknown) => {

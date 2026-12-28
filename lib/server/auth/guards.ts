@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/lib/server/auth/session";
 import { unauthorizedResponse } from "@/lib/api/responses";
-import { ROLES } from "@/lib/shared/constants";
+import { ADMIN_ACCESS_REQUIRED_MESSAGE, ROLES } from "@/lib/shared/constants";
 import { parsePositiveIntId } from "@/lib/shared/http/id";
 import type { Session } from "@/lib/server/auth/types";
 
@@ -113,7 +113,7 @@ export async function requireAdminSession(): Promise<
 
     if (session.user.role !== ROLES.ADMIN) {
         return NextResponse.json(
-            { error: "ไม่มีสิทธิ์เข้าถึง: สำหรับผู้ดูแลระบบเท่านั้น" },
+            { error: ADMIN_ACCESS_REQUIRED_MESSAGE },
             { status: 403 },
         );
     }

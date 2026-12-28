@@ -40,8 +40,9 @@ function getArchivedProjectName(name: string, projectId: number): string {
 
 /**
  * Locks the actor and the project, then repeats the access rule of
- * buildProjectAccessWhere on current rows. Revoked access reads as not found
- * and is checked before the version, so it never reveals project state.
+ * buildProjectAccessWhere on current rows. The actor must still be active,
+ * the owner included. Revoked access reads as not found and is checked before
+ * the version, so it never reveals project state.
  */
 async function lockAccessibleProject(
     tx: Prisma.TransactionClient,
@@ -49,15 +50,15 @@ async function lockAccessibleProject(
     userId: number,
 ): Promise<LockedProject> {
     const users = await lockProjectUsers(tx, [userId]);
+    if (!users.get(userId)?.isActive) throw new Error("PROJECT_NOT_FOUND");
     const project = await lockProject(tx, projectId);
     if (!project || project.deletedAt !== null) {
         throw new Error("PROJECT_NOT_FOUND");
     }
-    const isActiveMember =
-        users.get(userId) === true &&
+    const isMember =
         project.allowCoOwners &&
         project.coOwners.some((coOwner) => coOwner.coOwnerUserId === userId);
-    if (project.userId !== userId && !isActiveMember) {
+    if (project.userId !== userId && !isMember) {
         throw new Error("PROJECT_NOT_FOUND");
     }
     return project;

@@ -37,6 +37,9 @@ export const EditProjectModal: React.FC = () => {
         reloadProjectToEdit,
     } = useUserDashboardContext();
 
+    // Input typed while a request runs could be replaced by its answer.
+    const isFormLocked = isUpdatingProject || isReloadingProject;
+
     const handleClose = (): void => {
         if (isUpdatingProject) return;
         setShowEditProjectModal(false);
@@ -103,7 +106,7 @@ export const EditProjectModal: React.FC = () => {
                         <Input
                             value={editProjectName}
                             onChange={(e) => setEditProjectName(e.target.value)}
-                            disabled={isUpdatingProject}
+                            disabled={isFormLocked}
                             maxLength={PROJECT_NAME_MAX_LENGTH}
                             className="rounded-xl border-slate-200 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100 focus-visible:border-blue-500 focus-visible:ring-blue-500/20 h-11"
                             placeholder="ระบุชื่อโครงการ"
@@ -121,9 +124,9 @@ export const EditProjectModal: React.FC = () => {
                             onChange={(e) =>
                                 setEditProjectDescription(e.target.value)
                             }
-                            disabled={isUpdatingProject}
+                            disabled={isFormLocked}
                             maxLength={PROJECT_DESCRIPTION_MAX_LENGTH}
-                            className="w-full p-4 border border-slate-200 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100 rounded-2xl h-32 focus:outline-none focus-visible:border-blue-500 focus-visible:ring-4 focus-visible:ring-blue-500/10 transition-colors resize-none text-slate-700 text-sm"
+                            className="w-full p-4 border border-slate-200 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100 rounded-2xl h-32 focus:outline-none focus-visible:border-blue-500 focus-visible:ring-4 focus-visible:ring-blue-500/10 transition-colors resize-none text-slate-700 text-sm disabled:cursor-not-allowed disabled:opacity-50"
                             placeholder="ระบุคำอธิบายเกี่ยวกับโครงการนี้ (ถ้ามี)"
                         />
                         <p className="mt-2 text-right text-xs text-slate-500 dark:text-slate-400">
@@ -147,7 +150,7 @@ export const EditProjectModal: React.FC = () => {
                             !editProjectName.trim() ||
                             !hasChanges ||
                             editConflict?.latest === null ||
-                            isUpdatingProject
+                            isFormLocked
                         }
                         className="rounded-xl bg-blue-600 hover:bg-blue-700 text-white shadow-lg shadow-blue-500/20 h-11 px-6 font-semibold"
                     >

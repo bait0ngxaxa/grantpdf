@@ -69,6 +69,7 @@ export async function PATCH(req: Request): Promise<NextResponse> {
         }
 
         const report = await updateProjectReportStatusWithAudit({
+            projectId: parsed.data.projectId,
             reportId: parsed.data.reportId,
             status: parsed.data.status,
             adminNote: parsed.data.adminNote,

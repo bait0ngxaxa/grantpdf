@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useLayoutEffect, useRef } from "react";
 import type { Project } from "@/type";
 import { API_ROUTES } from "@/lib/shared/constants";
 import { toast } from "sonner";
@@ -87,11 +87,29 @@ export function useDashboardActions(params: DashboardActionsParams) {
     // State updates arrive after a second click, so a ref guards the request.
     const isMutatingProjectRef = useRef(false);
 
-    // Lets a slow reload notice that the form was closed or shows another project.
-    const editedProjectIdRef = useRef<string | null>(null);
-    useEffect(() => {
-        editedProjectIdRef.current = projectToEdit?.id ?? null;
-    }, [projectToEdit]);
+    // Counts openings, so a slow answer notices that its form was closed, even
+    // when the same project is open again.
+    const editSessionRef = useRef(0);
+    // The opening whose reload is running, if any.
+    const reloadingSessionRef = useRef<number | null>(null);
+    const editedProjectId = projectToEdit?.id ?? null;
+    useLayoutEffect(() => {
+        editSessionRef.current += 1;
+    }, [editedProjectId]);
+
+    // A reload must merge the input as it is when the answer arrives.
+    const editFormRef = useRef({
+        project: projectToEdit,
+        name: editProjectName,
+        description: editProjectDescription,
+    });
+    useLayoutEffect(() => {
+        editFormRef.current = {
+            project: projectToEdit,
+            name: editProjectName,
+            description: editProjectDescription,
+        };
+    }, [projectToEdit, editProjectName, editProjectDescription]);
 
     const refreshAfterSave = useCallback(async (): Promise<void> => {
         try {
@@ -215,6 +233,7 @@ export function useDashboardActions(params: DashboardActionsParams) {
             !projectToEdit ||
             !editProjectName.trim() ||
             (editConflict !== null && editConflict.latest === null) ||
+            reloadingSessionRef.current === editSessionRef.current ||
             isMutatingProjectRef.current
         ) {
             return;
@@ -229,6 +248,7 @@ export function useDashboardActions(params: DashboardActionsParams) {
             return;
         }
 
+        const session = editSessionRef.current;
         isMutatingProjectRef.current = true;
         setIsUpdatingProject(true);
 
@@ -254,16 +274,20 @@ export function useDashboardActions(params: DashboardActionsParams) {
                 );
             }
 
-            setShowEditProjectModal(false);
-            setProjectToEdit(null);
-            setEditProjectName("");
-            setEditProjectDescription("");
-            setEditConflict(null);
+            if (editSessionRef.current === session) {
+                setShowEditProjectModal(false);
+                setProjectToEdit(null);
+                setEditProjectName("");
+                setEditProjectDescription("");
+                setEditConflict(null);
+            }
             toast.success("อัปเดตโครงการสำเร็จ");
             await refreshAfterSave();
         } catch (err: unknown) {
             if (isProjectVersionConflict(err)) {
-                setEditConflict({ latest: null });
+                if (editSessionRef.current === session) {
+                    setEditConflict({ latest: null });
+                }
             } else {
                 console.error("Error updating project:", err);
             }
@@ -291,7 +315,15 @@ export function useDashboardActions(params: DashboardActionsParams) {
 
     // Load the stored project after a conflict without discarding user input
     const reloadProjectToEdit = useCallback(async (): Promise<void> => {
-        if (!projectToEdit || isReloadingProject) return;
+        const session = editSessionRef.current;
+        if (
+            !projectToEdit ||
+            reloadingSessionRef.current === session ||
+            isMutatingProjectRef.current
+        ) {
+            return;
+        }
+        reloadingSessionRef.current = session;
         setIsReloadingProject(true);
 
         try {
@@ -308,14 +340,13 @@ export function useDashboardActions(params: DashboardActionsParams) {
             const { project: latest } = (await res.json()) as {
                 project: LatestProjectValues;
             };
-            if (editedProjectIdRef.current !== projectToEdit.id) return;
-            const changedName =
-                editProjectName.trim() !== projectToEdit.name.trim();
+            const { project: base, name, description } = editFormRef.current;
+            if (editSessionRef.current !== session || !base) return;
+            const changedName = name.trim() !== base.name.trim();
             const changedDescription =
-                editProjectDescription.trim() !==
-                (projectToEdit.description ?? "").trim();
+                description.trim() !== (base.description ?? "").trim();
             setProjectToEdit({
-                ...projectToEdit,
+                ...base,
                 name: latest.name,
                 description: latest.description ?? undefined,
                 version: latest.version,
@@ -327,6 +358,7 @@ export function useDashboardActions(params: DashboardActionsParams) {
             setEditConflict({ latest });
             void fetchUserData().catch(() => undefined);
         } catch (err: unknown) {
+            if (editSessionRef.current !== session) return;
             console.error("Error reloading project:", err);
             toast.error("โหลดข้อมูลล่าสุดไม่สำเร็จ", {
                 description:
@@ -335,13 +367,13 @@ export function useDashboardActions(params: DashboardActionsParams) {
                         : "กรุณาตรวจสอบการเชื่อมต่อแล้วลองใหม่อีกครั้ง",
             });
         } finally {
-            setIsReloadingProject(false);
+            if (reloadingSessionRef.current === session) {
+                reloadingSessionRef.current = null;
+                setIsReloadingProject(false);
+            }
         }
     }, [
         projectToEdit,
-        isReloadingProject,
-        editProjectName,
-        editProjectDescription,
         fetchUserData,
         setProjectToEdit,
         setEditProjectName,
@@ -422,10 +454,12 @@ export function useDashboardActions(params: DashboardActionsParams) {
 
     const handleEditProject = useCallback(
         (project: Project) => {
+            editSessionRef.current += 1;
             setProjectToEdit(project);
             setEditProjectName(project.name);
             setEditProjectDescription(project.description || "");
             setEditConflict(null);
+            setIsReloadingProject(false);
             setShowEditProjectModal(true);
         },
         [

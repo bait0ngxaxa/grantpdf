@@ -1,6 +1,6 @@
 import { API_ROUTES } from "@/lib/shared/constants";
 import { useAdminDashboardContext } from "../contexts";
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type {
     AdminProject,
     ProgramSummary,
@@ -157,6 +157,7 @@ export const useProjectStatusActions = (): {
     if (openedProjectId !== filledProjectId) {
         setFilledProjectId(openedProjectId);
         setConflict(null);
+        setIsReloadingProject(false);
         if (openedProjectId && selectedProjectForStatus) {
             const draft = toAdminProjectDraft(selectedProjectForStatus);
             setAllowCoOwners(draft.allowCoOwners);
@@ -164,11 +165,16 @@ export const useProjectStatusActions = (): {
         }
     }
 
-    // Lets a slow reload notice that the form was closed or shows another project.
-    const openedProjectIdRef = useRef<string | null>(null);
-    useEffect(() => {
-        openedProjectIdRef.current = openedProjectId;
+    // Counts openings, so a slow answer notices that its form was closed, even
+    // when the same project is open again.
+    const formSessionRef = useRef(0);
+    // The opening whose reload is running, if any.
+    const reloadingSessionRef = useRef<number | null>(null);
+    useLayoutEffect(() => {
+        formSessionRef.current += 1;
     }, [openedProjectId]);
+    const isReloading = (): boolean =>
+        reloadingSessionRef.current === formSessionRef.current;
 
     const draft: AdminProjectDraft = {
         status: newStatus,
@@ -177,6 +183,11 @@ export const useProjectStatusActions = (): {
         allowCoOwners,
         coOwnerUserIds: selectedCoOwnerUserIds,
     };
+    // A reload must merge the input as it is when the answer arrives.
+    const formRef = useRef({ project: selectedProjectForStatus, draft });
+    useLayoutEffect(() => {
+        formRef.current = { project: selectedProjectForStatus, draft };
+    });
     const changes = selectedProjectForStatus
         ? getAdminProjectChanges(selectedProjectForStatus, draft)
         : {};
@@ -210,8 +221,12 @@ export const useProjectStatusActions = (): {
     };
 
     const reloadLatestProject = async (): Promise<void> => {
-        if (!selectedProjectForStatus || isReloadingProject) return;
+        if (!selectedProjectForStatus || isReloading() || isSavingRef.current) {
+            return;
+        }
 
+        const session = formSessionRef.current;
+        reloadingSessionRef.current = session;
         setIsReloadingProject(true);
         try {
             const response = await fetch(
@@ -227,11 +242,12 @@ export const useProjectStatusActions = (): {
             const { project: latest } = (await response.json()) as {
                 project: AdminProject;
             };
-            if (openedProjectIdRef.current !== latest.id) return;
+            const form = formRef.current;
+            if (formSessionRef.current !== session || !form.project) return;
             const next = rebaseAdminProjectDraft(
-                selectedProjectForStatus,
+                form.project,
                 latest,
-                draft,
+                form.draft,
             );
             setSelectedProjectForStatus(latest);
             setNewStatus(next.status);
@@ -242,6 +258,7 @@ export const useProjectStatusActions = (): {
             setConflict({ latest });
             void refreshProjects();
         } catch (error: unknown) {
+            if (formSessionRef.current !== session) return;
             console.error("Failed to reload project:", error);
             toast.error("โหลดข้อมูลล่าสุดไม่สำเร็จ", {
                 description:
@@ -250,7 +267,10 @@ export const useProjectStatusActions = (): {
                         : "กรุณาตรวจสอบการเชื่อมต่อแล้วลองใหม่อีกครั้ง",
             });
         } finally {
-            setIsReloadingProject(false);
+            if (reloadingSessionRef.current === session) {
+                reloadingSessionRef.current = null;
+                setIsReloadingProject(false);
+            }
         }
     };
 
@@ -260,6 +280,7 @@ export const useProjectStatusActions = (): {
             !selectedProjectForStatus ||
             !hasProjectChanges ||
             (conflict !== null && conflict.latest === null) ||
+            isReloading() ||
             isSavingRef.current
         ) {
             return;
@@ -269,6 +290,7 @@ export const useProjectStatusActions = (): {
             return;
         }
 
+        const session = formSessionRef.current;
         isSavingRef.current = true;
         setIsUpdatingStatus(true);
         try {
@@ -292,7 +314,7 @@ export const useProjectStatusActions = (): {
             const result = (await response
                 .json()
                 .catch(() => null)) as SaveProjectResponse | null;
-            closeStatusModal();
+            if (formSessionRef.current === session) closeStatusModal();
             toast.success(
                 result?.message ?? "บันทึกการเปลี่ยนแปลงโครงการสำเร็จแล้ว",
             );
@@ -303,7 +325,9 @@ export const useProjectStatusActions = (): {
             }
         } catch (error: unknown) {
             if (isProjectVersionConflict(error)) {
-                setConflict({ latest: null });
+                if (formSessionRef.current === session) {
+                    setConflict({ latest: null });
+                }
             } else {
                 console.error("Failed to update project:", error);
             }

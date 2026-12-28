@@ -16,6 +16,7 @@ import {
     invalidateProjectDashboards,
 } from "./mutationShared";
 import {
+    assertActiveAdmin,
     findProjectUserIds,
     getProjectAudience,
     lockProject,
@@ -120,7 +121,7 @@ function assertAssignable(
         );
     }
     for (const id of requested) {
-        if (!currentIds.has(id) && users.get(id) !== true) {
+        if (!currentIds.has(id) && !users.get(id)?.isActive) {
             throw publicApiError(
                 400,
                 "เลือกได้เฉพาะผู้ใช้ที่มีอยู่ในระบบเท่านั้น",
@@ -171,7 +172,7 @@ function planMembership(
         if (!replacesMembers || requested.has(coOwnerUserId)) return false;
         return (
             coOwnerUserId === project.userId ||
-            users.get(coOwnerUserId) !== false
+            users.get(coOwnerUserId)?.isActive !== false
         );
     });
     const addedUserIds = [...requested].filter((id) => !currentIds.has(id));
@@ -186,7 +187,7 @@ function planMembership(
         !coOwners.some(
             ({ coOwnerUserId }) =>
                 coOwnerUserId !== project.userId &&
-                users.get(coOwnerUserId) === true,
+                users.get(coOwnerUserId)?.isActive === true,
         )
     ) {
         throw publicApiError(400, SELECT_CO_OWNER_MESSAGE);
@@ -299,7 +300,7 @@ async function createAdminAudits(
                         (item) => item.coOwnerUserId,
                     ),
                     inactiveCoOwnerUserIds: nextIds.filter(
-                        (id) => users.get(id) === false,
+                        (id) => users.get(id)?.isActive === false,
                     ),
                 }),
             },
@@ -319,6 +320,7 @@ async function saveAdminProject(
         ...hintedUserIds,
         ...(params.coOwnerUserIds ?? []),
     ]);
+    assertActiveAdmin(users, actorUserId);
     const project = await lockProject(tx, params.projectId);
     if (!project || project.deletedAt !== null) {
         throw new Error("PROJECT_NOT_FOUND");
@@ -419,7 +421,6 @@ export async function updateAdminProjectWithAudit(
     if (actorUserId === null) throw new Error("Invalid actorUserId");
 
     const hintedUserIds = await findProjectUserIds(params.projectId);
-    if (!hintedUserIds) throw new Error("PROJECT_NOT_FOUND");
 
     let saved: Awaited<ReturnType<typeof saveAdminProject>>;
     try {

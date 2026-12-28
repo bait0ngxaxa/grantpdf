@@ -41,8 +41,9 @@ async function report(userId: number, data: { status?: string; reviewedAt?: Date
     });
     return id;
 }
-const review = (reportId: number, status: string = APPROVED, reviewedBy = admin) =>
+const review = (reportId: number, status: string = APPROVED, reviewedBy = admin, expectedProjectId = projectId) =>
     updateProjectReportStatusWithAudit({
+        projectId: expectedProjectId,
         reportId,
         // The database tests also cover callers that ignore the type.
         status: status as ReportReviewStatus,
@@ -85,6 +86,24 @@ it.each([
 
 it("reports a missing report as not found", async () => {
     await expect(review(2147483647)).rejects.toMatchObject({ status: 404 });
+});
+
+it.each([PENDING_REVIEW, APPROVED])("refuses a %s report sent with another project", async (status) => {
+    const id = await report(b, { status });
+    const other = await prisma.project.create({ data: { userId: b, name: randomUUID() } });
+    const before = [await projectState(projectId), await projectState(other.id)];
+    // The same answer for both states, so nothing about the report is revealed.
+    await expect(review(id, NEEDS_REVISION, admin, other.id)).rejects.toMatchObject({
+        status: 404,
+        publicMessage: "ไม่พบรายงาน",
+    });
+    await expect(review(id, NEEDS_REVISION, admin, 2147483647)).rejects.toMatchObject({ status: 404 });
+    expect([await projectState(projectId), await projectState(other.id)]).toEqual(before);
+
+    if (status !== PENDING_REVIEW) return;
+    expect((await review(id)).projectId).toBe(String(projectId));
+    const after = await projectState(projectId);
+    expect([after.audits.length, after.events.map(recipientsOf)]).toEqual([1, [[a, b, c]]]);
 });
 
 it.each([

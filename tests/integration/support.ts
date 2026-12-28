@@ -78,6 +78,25 @@ export async function overlapOnProject<T>(
     return started;
 }
 
+/**
+ * Waits until another connection is executing a matching statement. Call it
+ * while holding the lock that statement needs: it is then blocked, not merely
+ * slow, so no fixed delay is involved.
+ */
+export async function waitForStatement(...fragments: string[]): Promise<void> {
+    const pattern = `%${fragments.join("%")}%`;
+    await vi.waitFor(
+        async () => {
+            const rows = await prisma.$queryRaw<{ id: bigint }[]>`
+                SELECT ID AS id FROM information_schema.PROCESSLIST
+                WHERE ID <> CONNECTION_ID() AND DB = DATABASE()
+                AND COMMAND <> 'Sleep' AND INFO LIKE ${pattern}`;
+            expect(rows).toHaveLength(1);
+        },
+        { timeout: 4000, interval: 20 },
+    );
+}
+
 /** Everything one project mutation may write. Compare before and after a failure. */
 export async function projectState(projectId: number) {
     const [project, reports, events, audits] = await Promise.all([

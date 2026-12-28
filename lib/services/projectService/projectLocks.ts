@@ -1,8 +1,10 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
 import {
+    ADMIN_ACCESS_REQUIRED_MESSAGE,
     PROJECT_VERSION_CONFLICT_CODE,
     PROJECT_VERSION_CONFLICT_MESSAGE,
+    ROLES,
     USER_LIFECYCLE_STATUS,
 } from "@/lib/shared/constants";
 import { publicApiError, type PublicApiError } from "@/lib/shared/http/apiError";
@@ -28,8 +30,15 @@ export type LockedProject = Prisma.ProjectGetPayload<{
     select: typeof LOCKED_PROJECT_SELECT;
 }>;
 
-/** Whether each locked user is active. A missing key was never locked. */
-export type LockedUsers = ReadonlyMap<number, boolean>;
+interface LockedUser {
+    /** False for an inactive, soft-deleted or missing account. */
+    isActive: boolean;
+    /** Null when the account does not exist. */
+    role: string | null;
+}
+
+/** Account state read under the lock. A missing key was never locked. */
+export type LockedUsers = ReadonlyMap<number, LockedUser>;
 
 /** Membership gained a user between the lock hint and the project lock. */
 export class ProjectMembersChanged extends Error {
@@ -48,16 +57,15 @@ export function projectVersionConflict(): PublicApiError {
 
 /**
  * Owner and members to lock before the project. Runs outside the transaction
- * and only decides lock order, never the outcome of a mutation.
+ * and only decides lock order, never the outcome of a mutation. An unknown
+ * project has no users: the caller finds out after it has checked the actor.
  */
-export async function findProjectUserIds(
-    projectId: number,
-): Promise<number[] | null> {
+export async function findProjectUserIds(projectId: number): Promise<number[]> {
     const project = await prisma.project.findUnique({
         where: { id: projectId },
         select: { userId: true, coOwners: { select: { coOwnerUserId: true } } },
     });
-    if (!project) return null;
+    if (!project) return [];
     return [
         project.userId,
         ...project.coOwners.map((coOwner) => coOwner.coOwnerUserId),
@@ -66,24 +74,40 @@ export async function findProjectUserIds(
 
 /**
  * Takes shared User locks one primary key at a time in ascending order. Shared
- * locks stop deactivation and purge. They stay compatible with the foreign key
+ * locks stop deactivation, role changes and purge. They stay compatible with the foreign key
  * checks other transactions run on these users while holding a project lock.
  */
 export async function lockProjectUsers(
     tx: Prisma.TransactionClient,
     userIds: readonly number[],
 ): Promise<LockedUsers> {
-    const users = new Map<number, boolean>();
+    const users = new Map<number, LockedUser>();
     for (const id of [...new Set(userIds)].sort((a, b) => a - b)) {
-        const rows = await tx.$queryRaw<{ status: string; deletedAt: Date | null }[]>`
-            SELECT status, deleted_at AS deletedAt FROM User WHERE id = ${id} FOR SHARE`;
-        users.set(
-            id,
-            rows[0]?.status === USER_LIFECYCLE_STATUS.ACTIVE &&
+        const rows = await tx.$queryRaw<
+            { role: string; status: string; deletedAt: Date | null }[]
+        >`
+            SELECT role, status, deleted_at AS deletedAt
+            FROM User WHERE id = ${id} FOR SHARE`;
+        users.set(id, {
+            isActive:
+                rows[0]?.status === USER_LIFECYCLE_STATUS.ACTIVE &&
                 rows[0].deletedAt === null,
-        );
+            role: rows[0]?.role ?? null,
+        });
     }
     return users;
+}
+
+/**
+ * Repeats the admin guard on the locked account, because the session was
+ * checked before the transaction. Call it before looking at the project, so a
+ * former admin learns nothing about it.
+ */
+export function assertActiveAdmin(users: LockedUsers, actorUserId: number): void {
+    const actor = users.get(actorUserId);
+    if (!actor?.isActive || actor.role !== ROLES.ADMIN) {
+        throw publicApiError(403, ADMIN_ACCESS_REQUIRED_MESSAGE);
+    }
 }
 
 /**
@@ -125,9 +149,9 @@ export function getProjectAudience(
             : []),
     ]);
     return [...candidates].filter((id) => {
-        const active = users.get(id);
-        if (active === undefined) throw new ProjectMembersChanged();
-        return active;
+        const user = users.get(id);
+        if (user === undefined) throw new ProjectMembersChanged();
+        return user.isActive;
     });
 }
 

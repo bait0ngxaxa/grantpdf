@@ -204,27 +204,101 @@ describe("useProjectStatusActions", () => {
         expect(writes()).toHaveLength(0);
     });
 
-    it("ignores a reload that finishes after the form was closed", async () => {
+    const latest = { ...project, version: 9, status: "ปิดโครงการ" };
+    /** Stops at a conflict and starts a reload that the test answers later. */
+    async function startReload() {
         const result = await open();
-        act(() => result.current.setNewStatus("อนุมัติ"));
+        act(() => result.current.setStatusNote("draft1"));
         answer(409, conflict);
         await act(() => result.current.handleUpdateProjectStatus());
-        let respond: (response: Response) => void = () => undefined;
-        vi.mocked(fetch).mockReturnValueOnce(
-            new Promise((resolve) => {
-                respond = resolve;
-            }),
+        const answers: ((response: Response) => void)[] = [];
+        vi.mocked(fetch).mockImplementation(
+            () => new Promise((resolve) => answers.push(resolve)),
         );
-        let reload = Promise.resolve();
-        act(() => {
-            reload = result.current.reloadLatestProject();
+        act(() => void result.current.reloadLatestProject());
+        const finish = (index: number, response: Response) =>
+            act(async () => answers[index](response));
+        return { result, answers, finish };
+    }
+    type Current = ReturnType<typeof useHarness>;
+    const reopen = (current: Current, next: AdminProject) => {
+        current.setSelectedProjectForStatus(next);
+        current.setNewStatus(next.status);
+        current.setStatusNote(next.statusNote ?? "");
+        current.setSelectedProgramId(next.programId ?? "");
+        current.setIsStatusModalOpen(true);
+    };
+
+    it.each<[string, (current: Current) => void, object]>([
+        ["note", (c) => c.setStatusNote("draft2"), { statusNote: "draft2" }],
+        ["status", (c) => c.setNewStatus("แก้ไข"), { newStatus: "แก้ไข" }],
+        ["program", (c) => c.setSelectedProgramId("4"), { selectedProgramId: "4" }],
+        [
+            "co-owners",
+            (c) => c.setSelectedCoOwnerUserIds(["8", "9"]),
+            { selectedCoOwnerUserIds: ["8", "9"], allowCoOwners: true },
+        ],
+        ["co-owner switch", (c) => c.setAllowCoOwners(false), { allowCoOwners: false }],
+    ])("keeps a %s changed while the latest project loads", async (_field, edit, kept) => {
+        const { result, finish } = await startReload();
+        act(() => edit(result.current));
+        await finish(0, Response.json({ project: latest }));
+        expect(result.current).toMatchObject({
+            newStatus: "ปิดโครงการ",
+            statusNote: "draft1",
+            selectedProjectForStatus: { version: 9 },
+            ...kept,
         });
-        act(() => result.current.closeStatusModal());
+    });
+
+    it("runs one reload at a time and blocks saving during it", async () => {
+        const { result, answers, finish } = await startReload();
         await act(async () => {
-            respond(Response.json({ project: { ...project, version: 9 } }));
-            await reload;
+            void result.current.reloadLatestProject();
+            void result.current.handleUpdateProjectStatus();
         });
-        expect(result.current.selectedProjectForStatus).toBeNull();
+        expect(answers).toHaveLength(1);
+        await finish(0, Response.json({ error: "ล้มเหลว" }, { status: 500 }));
+        expect(result.current).toMatchObject({
+            statusNote: "draft1",
+            isReloadingProject: false,
+            conflict: { latest: null },
+        });
+    });
+
+    it.each<[string, AdminProject | null]>([
+        ["was closed", null],
+        ["shows another project", { ...project, id: "11", statusNote: "ใหม่" }],
+        ["was reopened on the same project", { ...project, statusNote: "ใหม่" }],
+    ])("ignores a reload that finishes after the form %s", async (_case, next) => {
+        const { result, finish } = await startReload();
+        act(() => result.current.closeStatusModal());
+        if (next) act(() => reopen(result.current, next));
+        expect(result.current.isReloadingProject).toBe(false);
+        await finish(0, Response.json({ project: latest }));
+        expect(result.current.selectedProjectForStatus).toEqual(next);
+        expect(result.current.statusNote).toBe(next?.statusNote ?? "");
         expect(result.current.conflict).toBeNull();
     });
+
+    it.each([200, 409])(
+        "does not let an older save answered %s close or mark a newer form",
+        async (status) => {
+            const result = await open();
+            act(() => result.current.setNewStatus("อนุมัติ"));
+            let respond: (response: Response) => void = () => undefined;
+            vi.mocked(fetch).mockReturnValueOnce(
+                new Promise((resolve) => {
+                    respond = resolve;
+                }),
+            );
+            act(() => void result.current.handleUpdateProjectStatus());
+            act(() => result.current.closeStatusModal());
+            act(() => reopen(result.current, project));
+            await act(async () => respond(Response.json(conflict, { status })));
+            expect(result.current.isStatusModalOpen).toBe(true);
+            expect(result.current.conflict).toBeNull();
+            expect(result.current.isUpdatingStatus).toBe(false);
+        },
+    );
 });

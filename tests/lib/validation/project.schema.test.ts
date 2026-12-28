@@ -156,10 +156,23 @@ describe("project schema validation", () => {
 
     it("accepts only final review results", () => {
         const review = (status: string) =>
-            updateProjectReportStatusSchema.safeParse({ reportId: "5", status }).success;
+            updateProjectReportStatusSchema.safeParse({ projectId: "10", reportId: "5", status })
+                .success;
         expect(review("อนุมัติแล้ว")).toBe(true);
         expect(review("ต้องแก้ไข")).toBe(true);
         expect(review("รอตรวจสอบ")).toBe(false);
         expect(review("อื่นๆ")).toBe(false);
     });
+
+    it.each([undefined, null, "", 0, -1, 1.5, "1e3", "10 ", true, 2147483648])(
+        "rejects a review for project %s with a refresh hint",
+        (projectId) => {
+            const result = updateProjectReportStatusSchema.safeParse({
+                projectId,
+                reportId: "5",
+                status: "อนุมัติแล้ว",
+            });
+            expect(result.error?.issues[0]?.message).toContain("กรุณารีเฟรชหน้า");
+        },
+    );
 });

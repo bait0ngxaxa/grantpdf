@@ -13,7 +13,10 @@ vi.mock("@/lib/services/dashboardStatsCache", () => ({
     invalidateDashboardStats: mocks.invalidateDashboardStats,
 }));
 
-import { updateProjectWithAudit } from "@/lib/services/projectService/editMutations";
+import {
+    deleteProjectWithAudit,
+    updateProjectWithAudit,
+} from "@/lib/services/projectService/editMutations";
 
 const activeProject = {
     id: 10,
@@ -88,6 +91,24 @@ describe("updateProjectWithAudit", () => {
         await expect(edit(userId)).rejects.toThrow("PROJECT_NOT_FOUND");
         expect(tx.project.updateMany).not.toHaveBeenCalled();
         expectNoEffects();
+    });
+
+    it.each([
+        ["inactive", [{ status: "inactive", deletedAt: null }]],
+        ["soft-deleted", [{ status: "active", deletedAt: new Date() }]],
+        ["missing", []],
+    ])("stops an owner whose account is %s before any project write", async (_case, rows) => {
+        const remove = () =>
+            deleteProjectWithAudit(10, 7, 3, { actorUserId: "7" });
+        for (const mutate of [remove, () => edit()]) {
+            use();
+            tx.$queryRaw.mockReset();
+            tx.$queryRaw.mockResolvedValueOnce(rows).mockResolvedValue([{ id: 10 }]);
+            // Even a stale version must not reveal that the project exists.
+            await expect(mutate()).rejects.toThrow("PROJECT_NOT_FOUND");
+            expect(tx.project.updateMany).toHaveBeenCalledTimes(0);
+            expectNoEffects();
+        }
     });
 
     it("rejects a stale version and a lost compare-and-swap as conflicts", async () => {

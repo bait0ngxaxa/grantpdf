@@ -19,6 +19,10 @@ export const projectReportSchema = z.object({
 });
 
 export const updateProjectReportStatusSchema = z.object({
+    // Pages opened before this field existed cannot send it.
+    projectId: databaseIdSchema(
+        "ไม่พบรหัสโครงการของรายงานที่ถูกต้อง กรุณารีเฟรชหน้าแล้วลองใหม่อีกครั้ง",
+    ),
     reportId: databaseIdSchema("รหัสรายงานไม่ถูกต้อง"),
     status: z.enum(REPORT_REVIEW_STATUSES, {
         message: "ผลตรวจต้องเป็นอนุมัติแล้วหรือต้องแก้ไขเท่านั้น",

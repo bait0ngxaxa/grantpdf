@@ -10,10 +10,11 @@ afterAll(async () => {
 });
 
 async function fixture(key: string) {
-    const account = (name: string) =>
+    const account = (name: string, role = "member") =>
         prisma.user.create({
-            data: { name, email: `${name}-${key}@example.invalid`, password: "disabled" },
+            data: { name, role, email: `${name}-${key}@example.invalid`, password: "disabled" },
         });
+    const admin = await account("admin", "admin");
     const owner = await account("owner");
     const member = await account("member");
     const data = { userId: owner.id, name: "ทุนวิจัย 🌱" };
@@ -27,7 +28,7 @@ async function fixture(key: string) {
                 allowCoOwners: ids.length > 0,
                 coOwnerUserIds: ids,
             },
-            { actorUserId: String(owner.id) },
+            { actorUserId: String(admin.id) },
         );
     };
     return { owner, member, project, assign, data };
