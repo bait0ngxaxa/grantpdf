@@ -4,16 +4,20 @@ export interface PublicApiError {
     kind: "public_api_error";
     status: number;
     publicMessage: string;
+    /** Stable machine-readable reason, sent only when a client acts on it. */
+    code?: string;
 }
 
 export function publicApiError(
     status: number,
     publicMessage: string,
+    code?: string,
 ): PublicApiError {
     return {
         kind: "public_api_error",
         status,
         publicMessage,
+        ...(code === undefined ? {} : { code }),
     };
 }
 

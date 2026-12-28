@@ -61,6 +61,8 @@ export interface ProjectSummary {
 export interface Project extends ProjectSummary {
     status: string;
     statusNote?: string;
+    /** Send back as expectedVersion when saving what was loaded with it. */
+    version: number;
     updated_at: string;
     userId?: string;
     userName?: string;

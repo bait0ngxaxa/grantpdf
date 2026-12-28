@@ -1,4 +1,5 @@
 import React from "react";
+import { ProjectConflictNotice } from "@/components/ProjectConflictNotice";
 import { Button } from "@/components/ui";
 import {
   Dialog,
@@ -47,6 +48,11 @@ interface ProjectStatusModalProps {
   setAllowCoOwners: (allowCoOwners: boolean) => void;
   selectedCoOwnerUserIds: string[];
   setSelectedCoOwnerUserIds: (coOwnerUserIds: string[]) => void;
+  hasProjectChanges: boolean;
+  coOwnerSelectionError: string | null;
+  conflict: { latest: AdminProject | null } | null;
+  isReloadingProject: boolean;
+  reloadLatestProject: () => Promise<void>;
   isUpdatingStatus: boolean;
   closeStatusModal: () => void;
   handleUpdateProjectStatus: () => void;
@@ -72,6 +78,11 @@ export const ProjectStatusModal: React.FC<ProjectStatusModalProps> = ({
   setAllowCoOwners,
   selectedCoOwnerUserIds,
   setSelectedCoOwnerUserIds,
+  hasProjectChanges,
+  coOwnerSelectionError,
+  conflict,
+  isReloadingProject,
+  reloadLatestProject,
   isUpdatingStatus,
   closeStatusModal,
   handleUpdateProjectStatus,
@@ -156,22 +167,47 @@ export const ProjectStatusModal: React.FC<ProjectStatusModalProps> = ({
   }, [selectedProjectForStatus]);
   const renderedProject = selectedProjectForStatus ?? displayedProject;
 
-  const hasCoOwnerChanges =
-    allowCoOwners !== selectedProjectForStatus?.allowCoOwners ||
-    selectedCoOwnerUserIds.join(",") !==
-      (selectedProjectForStatus?.coOwners || [])
-        .map((coOwner) => coOwner.id)
-        .join(",");
+  // Input typed while a request runs could be replaced by its answer.
+  const isFormLocked = isUpdatingStatus || isReloadingProject;
 
-  const hasProjectChanges =
-    newStatus !== selectedProjectForStatus?.status ||
-    statusNote !== (selectedProjectForStatus?.statusNote || "") ||
-    selectedProgramId !== (selectedProjectForStatus?.programId || "") ||
-    hasCoOwnerChanges;
-  const coOwnerSelectionError =
-    allowCoOwners && selectedCoOwnerUserIds.length === 0
-      ? "กรุณาเลือกเจ้าของร่วมอย่างน้อย 1 คน"
-      : null;
+  // The kept list replaces the stored one, so name whom a save would affect.
+  const latestCoOwners = conflict?.latest?.coOwners ?? [];
+  const keptCoOwnerIds = allowCoOwners ? selectedCoOwnerIdSet : new Set<string>();
+  const latestCoOwnerIds = new Set(latestCoOwners.map((user) => user.id));
+  const coOwnerEffects = [
+    {
+      label: "ถ้าบันทึก จะเพิ่มเจ้าของร่วม",
+      users: selectedCoOwnerOptions.filter(
+        (user) => keptCoOwnerIds.has(user.id) && !latestCoOwnerIds.has(user.id),
+      ),
+    },
+    {
+      label: "ถ้าบันทึก จะนำเจ้าของร่วมออก",
+      users: latestCoOwners.filter((user) => !keptCoOwnerIds.has(user.id)),
+    },
+  ]
+    .filter(({ users }) => users.length > 0)
+    .map(({ label, users }) => ({
+      label,
+      value: users.map((user) => user.name).join(", "),
+    }));
+
+  const latestValues = conflict?.latest
+    ? [
+        { label: "สถานะ", value: conflict.latest.status },
+        { label: "หมายเหตุ", value: conflict.latest.statusNote ?? "" },
+        { label: "โครงการหลัก", value: conflict.latest.programName ?? "" },
+        {
+          label: "เจ้าของร่วม",
+          value: conflict.latest.allowCoOwners
+            ? (conflict.latest.coOwners ?? [])
+                .map((coOwner) => coOwner.name)
+                .join(", ")
+            : "",
+        },
+        ...coOwnerEffects,
+      ]
+    : null;
 
   return (
     <Dialog
@@ -210,7 +246,20 @@ export const ProjectStatusModal: React.FC<ProjectStatusModalProps> = ({
               </DialogClose>
             </div>
 
-            <div className="mb-8 grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)] lg:items-start">
+            {conflict && (
+              <ProjectConflictNotice
+                latestValues={latestValues}
+                isReloading={isReloadingProject}
+                onReload={() => void reloadLatestProject()}
+              />
+            )}
+
+            <fieldset
+              disabled={isFormLocked}
+              aria-busy={isFormLocked}
+              className="mb-8 grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)] lg:items-start"
+            >
+              <legend className="sr-only">รายละเอียดที่แก้ไขได้</legend>
               <div className="min-w-0 rounded-2xl bg-slate-50 p-4 lg:col-start-1 lg:row-start-1 dark:bg-slate-700/50">
                 <p className="mb-2 text-sm text-slate-500 dark:text-slate-400">
                   โครงการ
@@ -301,7 +350,7 @@ export const ProjectStatusModal: React.FC<ProjectStatusModalProps> = ({
                   </span>
                 </label>
                 <select
-                      className="min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-slate-700 focus:outline-none focus-visible:border-blue-500 focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200"
+                      className="min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-slate-700 focus:outline-none focus-visible:border-blue-500 focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200"
                   value={newStatus}
                   onChange={(e) => setNewStatus(e.target.value)}
                 >
@@ -465,7 +514,7 @@ export const ProjectStatusModal: React.FC<ProjectStatusModalProps> = ({
                   </span>
                 </label>
                 <textarea
-                  className="h-24 w-full resize-none rounded-xl border border-slate-200 bg-white p-3 text-slate-700 focus:outline-none focus-visible:border-blue-500 focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200"
+                  className="h-24 w-full resize-none rounded-xl border border-slate-200 bg-white p-3 text-slate-700 focus:outline-none focus-visible:border-blue-500 focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200"
                   placeholder="เพิ่มคำอธิบายหรือหมายเหตุสำหรับผู้ใช้…"
                   value={statusNote}
                   maxLength={PROJECT_STATUS_NOTE_MAX_LENGTH}
@@ -475,7 +524,7 @@ export const ProjectStatusModal: React.FC<ProjectStatusModalProps> = ({
                   {statusNote.length}/{PROJECT_STATUS_NOTE_MAX_LENGTH}
                 </p>
               </div>
-            </div>
+            </fieldset>
 
             <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
               <Button
@@ -489,10 +538,11 @@ export const ProjectStatusModal: React.FC<ProjectStatusModalProps> = ({
               <Button
                 onClick={handleUpdateProjectStatus}
                 disabled={
-                  isUpdatingStatus ||
+                  isFormLocked ||
                   !!programsError ||
                   !!coOwnerUsersError ||
                   !!coOwnerSelectionError ||
+                  conflict?.latest === null ||
                   !hasProjectChanges
                 }
                 className={cn(

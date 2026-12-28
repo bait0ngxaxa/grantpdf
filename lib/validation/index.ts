@@ -17,7 +17,7 @@ export type {
 export type { SignupInput, ForgotPasswordInput, ResetPasswordInput } from "./schemas";
 export type {
     CreateProjectInput,
-    UpdateProjectStatusInput,
+    UpdateAdminProjectInput,
     UpdateAdminUserInput,
     UpdateProjectInput,
     GenerateSignedUrlInput,
@@ -40,7 +40,7 @@ export {
     forgotPasswordSchema,
     resetPasswordSchema,
     createProjectSchema,
-    updateProjectStatusSchema,
+    updateAdminProjectSchema,
     updateAdminUserSchema,
     updateProjectSchema,
     generateSignedUrlSchema,

@@ -19,7 +19,6 @@ export const AdminModals = () => {
         setStatusNote,
         selectedProgramId,
         setSelectedProgramId,
-        closeStatusModal,
         isProjectFilesModalOpen,
         selectedProjectForFiles,
         closeProjectFilesModal,
@@ -40,6 +39,12 @@ export const AdminModals = () => {
         setAllowCoOwners,
         selectedCoOwnerUserIds,
         setSelectedCoOwnerUserIds,
+        hasProjectChanges,
+        coOwnerSelectionError,
+        conflict,
+        isReloadingProject,
+        reloadLatestProject,
+        closeStatusModal,
         handleUpdateProjectStatus,
     } = useProjectStatusActions();
 
@@ -64,6 +69,11 @@ export const AdminModals = () => {
                 setAllowCoOwners={setAllowCoOwners}
                 selectedCoOwnerUserIds={selectedCoOwnerUserIds}
                 setSelectedCoOwnerUserIds={setSelectedCoOwnerUserIds}
+                hasProjectChanges={hasProjectChanges}
+                coOwnerSelectionError={coOwnerSelectionError}
+                conflict={conflict}
+                isReloadingProject={isReloadingProject}
+                reloadLatestProject={reloadLatestProject}
                 isUpdatingStatus={isUpdatingStatus}
                 closeStatusModal={closeStatusModal}
                 handleUpdateProjectStatus={handleUpdateProjectStatus}

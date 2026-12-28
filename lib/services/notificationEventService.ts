@@ -24,6 +24,11 @@ interface CreateNotificationEventInput {
     actionUrl?: string;
     metadata?: Record<string, unknown>;
     dedupeKey?: string;
+    /**
+     * Set when the key names one committed change, so a duplicate means the
+     * recipients would silently miss it. The transaction must fail instead.
+     */
+    rejectDuplicate?: boolean;
 }
 
 interface ReportReviewerTarget {
@@ -50,13 +55,6 @@ function uniqueRecipientIds(ids: number[], excludedId?: number): number[] {
         }
     }
     return [...uniqueIds];
-}
-
-function getOwnerAndCoOwnerRecipientIds(
-    ownerUserId: number,
-    coOwnerUserIds: number[] = [],
-): number[] {
-    return uniqueRecipientIds([ownerUserId, ...coOwnerUserIds]);
 }
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -142,7 +140,9 @@ export async function createNotificationEvent(
             },
         });
     } catch (error) {
-        if (!isUniqueConstraintError(error)) throw error;
+        if (input.rejectDuplicate || !isUniqueConstraintError(error)) {
+            throw error;
+        }
     }
 }
 
@@ -174,11 +174,10 @@ export async function notifyProjectStatusUpdated(
     params: {
         projectId: number;
         projectName: string;
-        ownerUserId: number;
-        coOwnerUserIds?: number[];
+        recipientUserIds: number[];
         status: string;
         actorUserId: number | null;
-        updatedAt: Date;
+        version: number;
     },
 ): Promise<void> {
     await createNotificationEvent(tx, {
@@ -186,10 +185,7 @@ export async function notifyProjectStatusUpdated(
         audience: NOTIFICATION_AUDIENCE.USER,
         actorUserId: params.actorUserId,
         projectId: params.projectId,
-        recipientUserIds: getOwnerAndCoOwnerRecipientIds(
-            params.ownerUserId,
-            params.coOwnerUserIds,
-        ),
+        recipientUserIds: params.recipientUserIds,
         title: "สถานะโครงการถูกอัปเดต",
         message: `โครงการ "${params.projectName}" เปลี่ยนเป็น "${params.status}"`,
         actionUrl: buildNotificationActionUrl({
@@ -198,7 +194,8 @@ export async function notifyProjectStatusUpdated(
             target: NOTIFICATION_ACTION_TARGET.STATUS,
         }),
         metadata: { projectName: params.projectName, status: params.status },
-        dedupeKey: `project-status:${params.projectId}:${params.updatedAt.getTime()}`,
+        dedupeKey: `project-status:${params.projectId}:v${params.version}`,
+        rejectDuplicate: true,
     });
 }
 
@@ -247,9 +244,9 @@ export async function notifyProjectReportReviewed(
         projectName: string;
         reportType: string;
         status: string;
-        ownerUserId: number;
-        coOwnerUserIds?: number[];
+        recipientUserIds: number[];
         actorUserId: number;
+        reviewedAt: Date;
     },
 ): Promise<void> {
     await createNotificationEvent(tx, {
@@ -258,10 +255,7 @@ export async function notifyProjectReportReviewed(
         actorUserId: params.actorUserId,
         projectId: params.projectId,
         projectReportId: params.reportId,
-        recipientUserIds: getOwnerAndCoOwnerRecipientIds(
-            params.ownerUserId,
-            params.coOwnerUserIds,
-        ),
+        recipientUserIds: params.recipientUserIds,
         title: "ผลตรวจรายงานพร้อมแล้ว",
         message: `${params.reportType} ของโครงการ "${params.projectName}" ถูกอัปเดตเป็น "${params.status}"`,
         actionUrl: buildNotificationActionUrl({
@@ -274,7 +268,10 @@ export async function notifyProjectReportReviewed(
             reportType: params.reportType,
             status: params.status,
         },
-        dedupeKey: `project-report-reviewed:${params.reportId}`,
+        // Older code used the report id alone, also for reviews that left the
+        // report pending. The review time keeps those keys from hiding this one.
+        dedupeKey: `project-report-reviewed:${params.reportId}:${params.reviewedAt.getTime()}`,
+        rejectDuplicate: true,
     });
 }
 
@@ -318,7 +315,7 @@ export async function notifyProjectCoOwnersAssigned(
         projectName: string;
         assignedUserIds: number[];
         actorUserId: number;
-        assignedAt: Date;
+        version: number;
     },
 ): Promise<void> {
     const recipientIds = uniqueRecipientIds(params.assignedUserIds);
@@ -340,6 +337,7 @@ export async function notifyProjectCoOwnersAssigned(
             target: NOTIFICATION_ACTION_TARGET.PROJECT,
         }),
         metadata: { projectName: params.projectName },
-        dedupeKey: `project-co-owner-assigned:${params.projectId}:${params.assignedAt.getTime()}:user`,
+        dedupeKey: `project-co-owner-assigned:${params.projectId}:v${params.version}:user`,
+        rejectDuplicate: true,
     });
 }

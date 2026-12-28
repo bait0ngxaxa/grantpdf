@@ -26,6 +26,20 @@ export const REPORT_STATUS = {
 
 export type ReportStatus = (typeof REPORT_STATUS)[keyof typeof REPORT_STATUS];
 
+/** A review only ever moves a pending report to one of these. */
+export const REPORT_REVIEW_STATUSES = [
+    REPORT_STATUS.APPROVED,
+    REPORT_STATUS.NEEDS_REVISION,
+] as const;
+
+export type ReportReviewStatus = (typeof REPORT_REVIEW_STATUSES)[number];
+
+export function isReportReviewStatus(
+    value: unknown,
+): value is ReportReviewStatus {
+    return REPORT_REVIEW_STATUSES.some((status) => status === value);
+}
+
 export const REPORT_STATUS_CONFIG = {
     [REPORT_STATUS.PENDING_REVIEW]: {
         badgeColor:

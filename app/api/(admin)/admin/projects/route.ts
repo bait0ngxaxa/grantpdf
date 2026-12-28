@@ -1,9 +1,8 @@
 import { type NextRequest, NextResponse } from "next/server";
 import {
     getAllProjectsPaginated,
-    updateProjectStatusWithAudit,
+    updateAdminProjectWithAudit,
 } from "@/lib/services/projectService";
-import { programExistsById } from "@/lib/services/programService";
 import { PAGINATION } from "@/lib/shared/constants";
 import { parsePositiveInt } from "@/lib/shared/http/queryParams";
 import { parsePositiveIntId } from "@/lib/shared/http/id";
@@ -13,6 +12,7 @@ import { applyAdminMutationRateLimit } from "@/lib/server/rate-limit/adminMutati
 import { readJsonBody, getFirstValidationMessage } from "@/lib/api/body";
 import { buildAuditContext } from "@/lib/api/requestContext";
 import {
+    adminProjectErrorResponse,
     publicErrorResponse,
     validationErrorResponse,
 } from "@/lib/api/responses";
@@ -67,53 +67,26 @@ export async function PUT(req: Request): Promise<NextResponse> {
             );
         }
 
-        const { projectId, status, statusNote, programId } = parsed.data;
         const guard = await requireAdminSession();
         if (isGuardError(guard)) return guard;
-        const { session } = guard;
 
-        if (programId !== undefined && programId !== null) {
-            const validProgram = await programExistsById(programId);
-            if (!validProgram) {
-                return NextResponse.json(
-                    { error: "โครงการหลักที่เลือกไม่ถูกต้อง" },
-                    { status: 400 },
-                );
-            }
-        }
-
-        const updatedProject = await updateProjectStatusWithAudit(
-            {
-                projectId,
-                status,
-                statusNote,
-                programId,
-            },
-            buildAuditContext(session, req),
+        const { changed, project } = await updateAdminProjectWithAudit(
+            parsed.data,
+            buildAuditContext(guard.session, req),
         );
 
         return NextResponse.json({
             success: true,
-            project: updatedProject,
-            message: `อัปเดตสถานะโครงการเป็น "${status}" สำเร็จ`,
+            changed,
+            project,
+            message: changed
+                ? "บันทึกการเปลี่ยนแปลงโครงการสำเร็จแล้ว"
+                : "ข้อมูลโครงการตรงกับที่บันทึกไว้แล้ว",
         });
     } catch (error) {
-        console.error("Error updating project status:", error);
-
-        if (error instanceof Error && error.message === "PROJECT_NOT_FOUND") {
-            return NextResponse.json(
-                { error: "ไม่พบโครงการ" },
-                { status: 404 },
-            );
-        }
-
-        if (error instanceof Error && error.message.includes("Invalid")) {
-            return NextResponse.json(
-                { error: "ข้อมูลสำหรับอัปเดตสถานะไม่ถูกต้อง" },
-                { status: 400 },
-            );
-        }
-
-        return publicErrorResponse(error, "Failed to update project status");
+        return adminProjectErrorResponse(
+            error,
+            "ไม่สามารถบันทึกการเปลี่ยนแปลงโครงการได้",
+        );
     }
 }

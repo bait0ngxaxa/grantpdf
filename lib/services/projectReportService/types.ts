@@ -54,7 +54,6 @@ export interface RawProjectReport {
     };
     project?: {
         name: string;
-        coOwners?: Array<{ coOwnerUserId: number }>;
         program?: {
             name: string;
         } | null;

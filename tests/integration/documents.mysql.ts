@@ -161,11 +161,12 @@ function beforePersistence(change: () => Promise<unknown>): void {
 }
 
 async function put(id: number, name: string) {
+    const { version } = await prisma.project.findUniqueOrThrow({ where: { id } });
     const { NextRequest } = await import("next/server");
     return PUT(
         new NextRequest(`http://localhost/api/projects/${id}`, {
             method: "PUT",
-            body: JSON.stringify({ name, description: "รายละเอียดใหม่" }),
+            body: JSON.stringify({ expectedVersion: version, name, description: "รายละเอียดใหม่" }),
         }),
         { params: Promise.resolve({ id: String(id) }) },
     );
@@ -192,7 +193,7 @@ it.each([[[]], [[big("0")]], [[big("2048")]], [[big("9007199254740993"), big("0"
         const row = await prisma.project.findUniqueOrThrow({ where: { id } });
         expect(body).toEqual({
             id: String(id), name: "โครงการป่าน้ำ", description: "รายละเอียดใหม่", status: "กำลังดำเนินการ",
-            statusNote: null, allowCoOwners: false, programId, userId: owner,
+            statusNote: null, allowCoOwners: false, programId, version: 2, userId: owner,
             created_at: row.created_at.toISOString(), updated_at: row.updated_at?.toISOString(),
             _count: { files: sizes.length },
         });

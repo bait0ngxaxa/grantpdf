@@ -13,114 +13,149 @@ vi.mock("@/lib/services/dashboardStatsCache", () => ({
     invalidateDashboardStats: mocks.invalidateDashboardStats,
 }));
 
-import { updateProjectWithAudit } from "@/lib/services/projectService/editMutations";
-
-interface MockTransactionClient {
-    project: {
-        findFirst: ReturnType<typeof vi.fn>;
-        updateMany: ReturnType<typeof vi.fn>;
-    };
-    auditLog: {
-        create: ReturnType<typeof vi.fn>;
-    };
-}
+import {
+    deleteProjectWithAudit,
+    updateProjectWithAudit,
+} from "@/lib/services/projectService/editMutations";
 
 const activeProject = {
     id: 10,
     name: "โครงการเดิม",
     description: "รายละเอียดเดิม",
+    status: "กำลังดำเนินการ",
+    statusNote: null,
+    programId: 1,
+    allowCoOwners: true,
     userId: 7,
-    coOwners: [],
+    version: 3,
+    deletedAt: null as Date | null,
+    coOwners: [{ id: 1, coOwnerUserId: 8 }],
 };
 
-describe("updateProjectWithAudit active-project invariant", () => {
-    let tx: MockTransactionClient;
+function createTransactionClient(project: typeof activeProject) {
+    return {
+        $queryRaw: vi
+            .fn()
+            .mockResolvedValueOnce([{ status: "active", deletedAt: null }])
+            .mockResolvedValue([{ id: 10 }]),
+        project: {
+            findUnique: vi.fn().mockResolvedValue(project),
+            findUniqueOrThrow: vi.fn().mockResolvedValue({
+                ...project,
+                name: "โครงการใหม่",
+                description: "รายละเอียดใหม่",
+                version: 4,
+                created_at: new Date("2026-01-01T00:00:00.000Z"),
+                updated_at: new Date("2026-01-02T00:00:00.000Z"),
+                _count: { files: 0 },
+            }),
+            updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+        auditLog: { create: vi.fn().mockResolvedValue({ id: BigInt(1) }) },
+    };
+}
+
+describe("updateProjectWithAudit", () => {
+    let tx: ReturnType<typeof createTransactionClient>;
+
+    function use(project: Partial<typeof activeProject> = {}): void {
+        tx = createTransactionClient({ ...activeProject, ...project });
+        mocks.transaction.mockImplementation(async (callback) => callback(tx));
+    }
+    const edit = (
+        userId = 7,
+        version = 3,
+        name = " โครงการใหม่ ",
+        description = " รายละเอียดใหม่ ",
+    ) =>
+        updateProjectWithAudit(10, userId, version, name, description, {
+            actorUserId: String(userId),
+        });
+    function expectNoEffects(): void {
+        expect(tx.auditLog.create).not.toHaveBeenCalled();
+        expect(mocks.invalidateDashboardStats).not.toHaveBeenCalled();
+    }
 
     beforeEach(() => {
         vi.clearAllMocks();
-        tx = {
-            project: {
-                findFirst: vi.fn().mockResolvedValue(activeProject),
-                updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-            },
-            auditLog: { create: vi.fn().mockResolvedValue({ id: BigInt(1) }) },
-        };
-        mocks.transaction.mockImplementation(async (callback) =>
-            callback(tx as never),
-        );
         mocks.invalidateDashboardStats.mockResolvedValue(undefined);
+        use();
     });
 
-    it("rejects when the project is archived before the conditional update", async () => {
+    it.each([
+        ["archived", 7, { deletedAt: new Date() }],
+        ["co-owner access is off", 8, { allowCoOwners: false }],
+        ["the user is not a member", 9, {}],
+    ])("rejects without a write when %s", async (_case, userId, project) => {
+        use(project);
+        await expect(edit(userId)).rejects.toThrow("PROJECT_NOT_FOUND");
+        expect(tx.project.updateMany).not.toHaveBeenCalled();
+        expectNoEffects();
+    });
+
+    it.each([
+        ["inactive", [{ status: "inactive", deletedAt: null }]],
+        ["soft-deleted", [{ status: "active", deletedAt: new Date() }]],
+        ["missing", []],
+    ])("stops an owner whose account is %s before any project write", async (_case, rows) => {
+        const remove = () =>
+            deleteProjectWithAudit(10, 7, 3, { actorUserId: "7" });
+        for (const mutate of [remove, () => edit()]) {
+            use();
+            tx.$queryRaw.mockReset();
+            tx.$queryRaw.mockResolvedValueOnce(rows).mockResolvedValue([{ id: 10 }]);
+            // Even a stale version must not reveal that the project exists.
+            await expect(mutate()).rejects.toThrow("PROJECT_NOT_FOUND");
+            expect(tx.project.updateMany).toHaveBeenCalledTimes(0);
+            expectNoEffects();
+        }
+    });
+
+    it("rejects a stale version and a lost compare-and-swap as conflicts", async () => {
+        await expect(edit(7, 2)).rejects.toMatchObject({
+            status: 409,
+            code: "PROJECT_VERSION_CONFLICT",
+        });
+        expect(tx.project.updateMany).not.toHaveBeenCalled();
+
+        use();
         tx.project.updateMany.mockResolvedValueOnce({ count: 0 });
-
-        await expect(
-            updateProjectWithAudit(
-                10,
-                7,
-                "โครงการใหม่",
-                "รายละเอียดใหม่",
-                { actorUserId: "7" },
-            ),
-        ).rejects.toThrow("PROJECT_NOT_FOUND");
-
-        expect(tx.auditLog.create).not.toHaveBeenCalled();
-        expect(mocks.invalidateDashboardStats).not.toHaveBeenCalled();
+        await expect(edit()).rejects.toMatchObject({
+            code: "PROJECT_VERSION_CONFLICT",
+        });
+        expectNoEffects();
     });
 
-    it("updates an active project without changing owner/co-owner access semantics", async () => {
-        tx.project.findFirst
-            .mockResolvedValueOnce(activeProject)
-            .mockResolvedValueOnce({
-                ...activeProject,
-                name: "โครงการใหม่",
-                description: "รายละเอียดใหม่",
-                created_at: new Date("2026-01-01T00:00:00.000Z"),
-                updated_at: new Date("2026-01-02T00:00:00.000Z"),
-                deletedAt: null,
-                status: "กำลังดำเนินการ",
-                statusNote: null,
-                programId: 1,
-                allowCoOwners: true,
-                files: [],
-                _count: { files: 0 },
-            });
+    it.each([7, 8])("lets owner and co-owner (%s) edit and audits versions", async (userId) => {
+        const result = await edit(userId);
 
-        const result = await updateProjectWithAudit(
-            10,
-            7,
-            " โครงการใหม่ ",
-            " รายละเอียดใหม่ ",
-            { actorUserId: "7" },
-        );
-
-        expect(result.name).toBe("โครงการใหม่");
+        expect(result).toMatchObject({ name: "โครงการใหม่", version: 4 });
         expect(tx.project.updateMany).toHaveBeenCalledWith({
-            where: {
-                id: 10,
-                deletedAt: null,
-                OR: [
-                    { userId: 7 },
-                    {
-                        allowCoOwners: true,
-                        coOwners: {
-                            some: {
-                                coOwnerUserId: 7,
-                                coOwnerUser: {
-                                    status: "active",
-                                    deletedAt: null,
-                                },
-                            },
-                        },
-                    },
-                ],
-            },
+            where: { id: 10, userId: 7, deletedAt: null, version: 3 },
             data: {
                 name: "โครงการใหม่",
                 description: "รายละเอียดใหม่",
+                version: { increment: 1 },
             },
         });
         expect(tx.auditLog.create).toHaveBeenCalledOnce();
-        expect(mocks.invalidateDashboardStats).toHaveBeenCalledWith([7]);
+        expect(tx.auditLog.create.mock.calls[0][0].data.details).toMatchObject({
+            previousVersion: 3,
+            newVersion: 4,
+            previousName: "โครงการเดิม",
+        });
+        expect(mocks.invalidateDashboardStats).toHaveBeenCalledWith([7, 8]);
+    });
+
+    it("writes nothing when the submitted text is unchanged", async () => {
+        await edit(7, 3, "โครงการเดิม", "รายละเอียดเดิม");
+        expect(tx.project.updateMany).not.toHaveBeenCalled();
+        expectNoEffects();
+    });
+
+    it("reports success when only the cache fails after commit", async () => {
+        vi.spyOn(console, "error").mockImplementationOnce(() => undefined);
+        mocks.invalidateDashboardStats.mockRejectedValueOnce(new Error("cache"));
+        await expect(edit()).resolves.toMatchObject({ version: 4 });
     });
 });

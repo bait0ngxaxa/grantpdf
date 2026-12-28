@@ -9,6 +9,7 @@ function buildProject(overrides: Partial<AdminProject>): AdminProject {
         name: "โครงการทดสอบ",
         description: "",
         created_at: "2026-01-01T00:00:00.000Z",
+        version: 1,
         updated_at: "2026-01-01T00:00:00.000Z",
         status: PROJECT_STATUS.IN_PROGRESS,
         userId: "10",

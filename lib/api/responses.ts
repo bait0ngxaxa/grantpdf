@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { toPublicApiError } from "@/lib/shared/http/apiError";
+import { isPublicApiError, toPublicApiError } from "@/lib/shared/http/apiError";
 
 interface RateLimitedResponseInput {
     retryAfter?: number;
@@ -56,7 +56,26 @@ export function publicErrorResponse(
 ): NextResponse {
     const mappedError = toPublicApiError(error, fallbackMessage);
     return NextResponse.json(
-        { error: mappedError.publicMessage },
+        {
+            error: mappedError.publicMessage,
+            ...(mappedError.code === undefined
+                ? {}
+                : { code: mappedError.code }),
+        },
         { status: mappedError.status },
     );
+}
+
+/** Expected refusals keep their message. Anything else is logged, not exposed. */
+export function adminProjectErrorResponse(
+    error: unknown,
+    fallbackMessage: string,
+): NextResponse {
+    if (error instanceof Error && error.message === "PROJECT_NOT_FOUND") {
+        return NextResponse.json({ error: "ไม่พบโครงการ" }, { status: 404 });
+    }
+    if (!isPublicApiError(error)) {
+        console.error("Error saving admin project:", error);
+    }
+    return publicErrorResponse(error, fallbackMessage);
 }

@@ -7,6 +7,7 @@ import {
     getProjectReportsForAdmin,
     updateProjectReportStatusWithAudit,
 } from "@/lib/services/projectReportService";
+import { isPublicApiError } from "@/lib/shared/http/apiError";
 import { parsePositiveIntId } from "@/lib/shared/http/id";
 import { updateProjectReportStatusSchema } from "@/lib/validation/schemas";
 import { readJsonBody, getFirstValidationMessage } from "@/lib/api/body";
@@ -68,6 +69,7 @@ export async function PATCH(req: Request): Promise<NextResponse> {
         }
 
         const report = await updateProjectReportStatusWithAudit({
+            projectId: parsed.data.projectId,
             reportId: parsed.data.reportId,
             status: parsed.data.status,
             adminNote: parsed.data.adminNote,
@@ -91,7 +93,9 @@ export async function PATCH(req: Request): Promise<NextResponse> {
             );
         }
 
-        console.error("Error updating admin report:", error);
+        if (!isPublicApiError(error)) {
+            console.error("Error updating admin report:", error);
+        }
         return publicErrorResponse(error, "ไม่สามารถอัปเดตรายงานได้");
     }
 }

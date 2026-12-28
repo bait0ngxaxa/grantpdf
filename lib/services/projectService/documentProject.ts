@@ -165,7 +165,7 @@ export async function bindDocumentProject(
         if (project.deletedAt !== null) {
             await tx.project.update({
                 where: { id: project.id },
-                data: { deletedAt: null },
+                data: { deletedAt: null, version: { increment: 1 } },
                 select: { id: true },
             });
             await notifyProjectCreated(tx, {

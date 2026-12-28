@@ -3,6 +3,7 @@ export * from "./fileDeletionStatus";
 export * from "./idempotency";
 export * from "./pagination";
 export * from "./projectStatus";
+export * from "./projectVersion";
 export * from "./rateLimit";
 export * from "./report";
 export * from "./roles";

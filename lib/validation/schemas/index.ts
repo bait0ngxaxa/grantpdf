@@ -37,15 +37,14 @@ export {
 // Project/API mutation schemas + types
 export {
     createProjectSchema,
-    updateProjectStatusSchema,
     updateAdminProjectSchema,
     updateProjectCoOwnersSchema,
     updateAdminUserSchema,
     updateProjectSchema,
+    projectVersionQuerySchema,
     createProgramSchema,
     updateProgramSchema,
     type CreateProjectInput,
-    type UpdateProjectStatusInput,
     type UpdateAdminProjectInput,
     type UpdateProjectCoOwnersInput,
     type UpdateAdminUserInput,

@@ -107,14 +107,6 @@ export async function programExists(id: number): Promise<boolean> {
     return count > 0;
 }
 
-/** Verify a program exists regardless of active status — used by admin */
-export async function programExistsById(id: number): Promise<boolean> {
-    const count = await prisma.program.count({
-        where: { id },
-    });
-    return count > 0;
-}
-
 interface CreateProgramData {
     name: string;
     description?: string;

@@ -12,6 +12,7 @@ export interface ProjectMutationResult {
     statusNote: string | null;
     allowCoOwners: boolean;
     programId: number | null;
+    version: number;
     created_at: string;
     updated_at: string | null;
     userId: number;
@@ -30,6 +31,7 @@ export interface RawProject {
     description: string | null;
     status: string;
     statusNote: string | null;
+    version: number;
     created_at: Date;
     updated_at: Date;
     user: {
@@ -107,11 +109,24 @@ export interface GetAllFilesPaginatedParams {
     fileType?: string;
 }
 
-export interface UpdateProjectStatusParams {
+/** Fields left undefined keep their current value. */
+export interface UpdateAdminProjectParams {
     projectId: number;
-    status: string;
-    statusNote?: string | null;
+    expectedVersion: number;
+    status?: string;
+    /** An empty string clears the note. */
+    statusNote?: string;
+    /** Null clears the program. */
     programId?: number | null;
+    allowCoOwners?: boolean;
+    /** Replaces the active members. */
+    coOwnerUserIds?: number[];
+}
+
+export interface AdminProjectMutationResult {
+    /** False when the request matched the current state and wrote nothing. */
+    changed: boolean;
+    project: AdminProject;
 }
 
 export interface ProjectAuditContext {
@@ -120,11 +135,4 @@ export interface ProjectAuditContext {
     ip?: string;
     userAgent?: string;
     requestId?: string;
-}
-
-export interface UpdateProjectCoOwnersParams {
-    projectId: number;
-    allowCoOwners: boolean;
-    coOwnerUserIds: number[];
-    assignedById: number;
 }

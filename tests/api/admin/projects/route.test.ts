@@ -8,28 +8,22 @@ vi.mock("@/lib/server/auth/guards", () => ({
 
 vi.mock("@/lib/services/projectService", () => ({
     getAllProjectsPaginated: vi.fn(),
-    updateProjectStatus: vi.fn(),
-    updateProjectStatusWithAudit: vi.fn(),
-}));
-
-vi.mock("@/lib/services/programService", () => ({
-    programExistsById: vi.fn(),
+    updateAdminProjectWithAudit: vi.fn(),
 }));
 
 import { requireAdminSession, isGuardError } from "@/lib/server/auth/guards";
 import {
     getAllProjectsPaginated,
-    updateProjectStatusWithAudit,
+    updateAdminProjectWithAudit,
 } from "@/lib/services/projectService";
-import { programExistsById } from "@/lib/services/programService";
 import { GET, PUT } from "@/app/api/(admin)/admin/projects/route";
 import { PAGINATION } from "@/lib/shared/constants";
+import { publicApiError } from "@/lib/shared/http/apiError";
 
 const mockedRequireAdminSession = vi.mocked(requireAdminSession);
 const mockedIsGuardError = vi.mocked(isGuardError);
 const mockedGetAllProjectsPaginated = vi.mocked(getAllProjectsPaginated);
-const mockedUpdateProjectStatusWithAudit = vi.mocked(updateProjectStatusWithAudit);
-const mockedProgramExistsById = vi.mocked(programExistsById);
+const mockedUpdate = vi.mocked(updateAdminProjectWithAudit);
 
 describe("admin projects route GET", () => {
     beforeEach(() => {
@@ -71,75 +65,57 @@ describe("admin projects route GET", () => {
 });
 
 describe("admin projects route PUT", () => {
+    const put = (body: unknown): Promise<Response> =>
+        PUT(
+            new Request("http://localhost/api/admin/projects", {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(body),
+            }),
+        );
+
     beforeEach(() => {
         vi.clearAllMocks();
         mockedIsGuardError.mockImplementation(
             (result): result is NextResponse => result instanceof NextResponse,
         );
-        mockedProgramExistsById.mockResolvedValue(true);
-    });
-
-    it("returns 400 when selected program does not exist", async () => {
-        mockedRequireAdminSession.mockResolvedValue({
-            session: { user: { id: "1", role: "admin" } },
-            userId: "1",
-        } as never);
-        mockedProgramExistsById.mockResolvedValue(false);
-
-        const request = new Request("http://localhost/api/admin/projects", {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                projectId: 10,
-                status: "กำลังดำเนินการ",
-                statusNote: "",
-                programId: 99,
-            }),
-        });
-
-        const response = await PUT(request);
-        const body = await response.json();
-
-        expect(response.status).toBe(400);
-        expect(body.error).toBe("โครงการหลักที่เลือกไม่ถูกต้อง");
-        expect(mockedUpdateProjectStatusWithAudit).not.toHaveBeenCalled();
-    });
-
-    it("passes programId through when payload is valid", async () => {
         mockedRequireAdminSession.mockResolvedValue({
             session: { user: { id: "1", role: "admin", email: "admin@test.com" } },
             userId: "1",
         } as never);
-        mockedUpdateProjectStatusWithAudit.mockResolvedValue({
-            id: "10",
-            name: "โครงการ A",
-            status: "อนุมัติ",
-            statusNote: "",
-            programId: "3",
-            programName: "VBHC1(policy)",
-            userEmail: "owner@test.com",
+    });
+
+    it("passes exactly the submitted fields to one combined mutation", async () => {
+        mockedUpdate.mockResolvedValue({
+            changed: true,
+            project: { id: "10", version: 4 },
         } as never);
 
-        const request = new Request("http://localhost/api/admin/projects", {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                projectId: 10,
-                status: "อนุมัติ",
-                statusNote: "",
-                programId: 3,
-            }),
+        const response = await put({
+            projectId: "10",
+            expectedVersion: 3,
+            status: "อนุมัติ",
+            statusNote: "",
+            programId: null,
+            allowCoOwners: true,
+            coOwnerUserIds: [2],
         });
 
-        const response = await PUT(request);
-
         expect(response.status).toBe(200);
-        expect(mockedUpdateProjectStatusWithAudit).toHaveBeenCalledWith(
+        expect(await response.json()).toMatchObject({
+            success: true,
+            changed: true,
+            project: { version: 4 },
+        });
+        expect(mockedUpdate).toHaveBeenCalledExactlyOnceWith(
             {
                 projectId: 10,
+                expectedVersion: 3,
                 status: "อนุมัติ",
                 statusNote: "",
-                programId: 3,
+                programId: null,
+                allowCoOwners: true,
+                coOwnerUserIds: [2],
             },
             expect.objectContaining({
                 actorUserId: "1",
@@ -148,30 +124,43 @@ describe("admin projects route PUT", () => {
         );
     });
 
-    it("returns 404 when project disappears before update", async () => {
-        mockedRequireAdminSession.mockResolvedValue({
-            session: { user: { id: "1", role: "admin", email: "admin@test.com" } },
-            userId: "1",
-        } as never);
-        mockedUpdateProjectStatusWithAudit.mockRejectedValue(
-            new Error("PROJECT_NOT_FOUND"),
-        );
-
-        const request = new Request("http://localhost/api/admin/projects", {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                projectId: 10,
-                status: "อนุมัติ",
-                statusNote: "",
-                programId: 3,
-            }),
+    it("refuses the request of a page opened before versions existed", async () => {
+        const response = await put({
+            projectId: "10",
+            status: "อนุมัติ",
+            statusNote: "",
+            programId: 3,
         });
+        expect(response.status).toBe(400);
+        expect((await response.json()).error).toContain("กรุณารีเฟรชหน้า");
+        expect(mockedUpdate).not.toHaveBeenCalled();
+    });
 
-        const response = await PUT(request);
-        const body = await response.json();
+    it("stops non-admins before the mutation", async () => {
+        mockedRequireAdminSession.mockResolvedValue(
+            NextResponse.json({}, { status: 403 }),
+        );
+        const response = await put({ projectId: 10, expectedVersion: 3, status: "อนุมัติ" });
+        expect(response.status).toBe(403);
+        expect(mockedUpdate).not.toHaveBeenCalled();
+    });
 
-        expect(response.status).toBe(404);
-        expect(body.error).toBe("ไม่พบโครงการ");
+    it.each([
+        [new Error("PROJECT_NOT_FOUND"), 404, { error: "ไม่พบโครงการ" }],
+        [
+            publicApiError(400, "โครงการหลักที่เลือกไม่ถูกต้อง"),
+            400,
+            { error: "โครงการหลักที่เลือกไม่ถูกต้อง" },
+        ],
+        [
+            publicApiError(409, "ข้อมูลเปลี่ยน", "PROJECT_VERSION_CONFLICT"),
+            409,
+            { error: "ข้อมูลเปลี่ยน", code: "PROJECT_VERSION_CONFLICT" },
+        ],
+    ])("maps service refusals", async (error, status, body) => {
+        mockedUpdate.mockRejectedValue(error);
+        const response = await put({ projectId: 10, expectedVersion: 3, programId: 3 });
+        expect(response.status).toBe(status);
+        expect(await response.json()).toEqual(body);
     });
 });
