@@ -32,6 +32,7 @@ export function BudgetSection({
                     label="งวด 1"
                     name="sec1"
                     type="number"
+                    step="0.01"
                     placeholder="ระบุจำนวนเงินงวด 1 (ตัวเลข)"
                     value={formData.sec1}
                     onChange={handleChange}
@@ -41,6 +42,7 @@ export function BudgetSection({
                     label="งวด 2"
                     name="sec2"
                     type="number"
+                    step="0.01"
                     placeholder="ระบุจำนวนเงินงวด 2 (ตัวเลข)"
                     value={formData.sec2}
                     onChange={handleChange}
@@ -50,6 +52,7 @@ export function BudgetSection({
                     label="งวด 3"
                     name="sec3"
                     type="number"
+                    step="0.01"
                     placeholder="ระบุจำนวนเงินงวด 3 (ตัวเลข)"
                     value={formData.sec3}
                     onChange={handleChange}
@@ -59,6 +62,7 @@ export function BudgetSection({
                     label="รวม"
                     name="sum"
                     type="number"
+                    step="0.01"
                     placeholder="ระบุจำนวนเงินรวม (ตัวเลข)"
                     value={formData.sum}
                     onChange={handleChange}

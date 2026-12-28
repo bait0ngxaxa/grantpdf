@@ -1,10 +1,6 @@
 import { NextResponse } from "next/server";
 import { getFileResourceUrls } from "@/lib/domain/files";
-import type {
-    DocumentIdempotencyContext,
-    DocumentRecordCompletion,
-    ProjectResult,
-} from "./types";
+import type { ProjectResult } from "./types";
 
 export function handleDocumentError(error: unknown): NextResponse {
     console.error("Error generating document:", error);
@@ -28,19 +24,6 @@ export function createDocumentResponseBody(
             description: project.description,
         },
     };
-}
-
-export function createDocumentRecordCompletion(
-    idempotency: DocumentIdempotencyContext | undefined,
-    project: ProjectResult,
-): DocumentRecordCompletion | undefined {
-    if (!idempotency) return undefined;
-    return (tx, resourceId) =>
-        idempotency.complete(
-            tx,
-            resourceId,
-            createDocumentResponseBody(resourceId, project),
-        );
 }
 
 export function buildSuccessResponse(

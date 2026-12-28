@@ -1,5 +1,4 @@
 export {
-    findProjectByNameAndUser,
     findProjectByIdAndUser,
     getUserProjectStats,
     getProjectsByUserIdPaginated,

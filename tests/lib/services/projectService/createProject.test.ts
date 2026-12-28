@@ -6,8 +6,6 @@ vi.mock("@/lib/server/db", () => ({
         $transaction: vi.fn(),
         project: {
             findUnique: vi.fn(),
-            findUniqueOrThrow: vi.fn(),
-            update: vi.fn(),
         },
     },
 }));
@@ -17,7 +15,7 @@ vi.mock("@/lib/services/redisJsonCache", () => ({
 }));
 
 import { prisma } from "@/lib/server/db";
-import { createProject } from "@/lib/services/projectService/mutations";
+import { createProjectWithAudit } from "@/lib/services/projectService/mutations";
 
 interface MockTransactionClient {
     project: {
@@ -92,7 +90,6 @@ function createProjectRecord(): MockProjectRecord {
 
 const mockedTransaction = vi.mocked(prisma.$transaction);
 const mockedFindUnique = vi.mocked(prisma.project.findUnique);
-const mockedProjectUpdate = vi.mocked(prisma.project.update);
 
 function createP2002Error(): Prisma.PrismaClientKnownRequestError {
     return new Prisma.PrismaClientKnownRequestError("duplicate", {
@@ -101,7 +98,7 @@ function createP2002Error(): Prisma.PrismaClientKnownRequestError {
     });
 }
 
-describe("createProject", () => {
+describe("createProjectWithAudit", () => {
     let tx: MockTransactionClient;
 
     beforeEach(() => {
@@ -117,16 +114,19 @@ describe("createProject", () => {
     });
 
     it("creates notifications when a project is created through the shared mutation", async () => {
-        const result = await createProject(
+        const result = await createProjectWithAudit(
             7,
             "โครงการจากเอกสาร",
             "รายละเอียด",
             3,
+            { actorUserId: "7" },
         );
 
         expect(result.id).toBe("88");
-        expect(result.origin).toBe("created");
-        expect(result.previousDeletedAt).toBeNull();
+        expect(JSON.parse(JSON.stringify(result))).toEqual(result);
+        expect(Object.keys(result)).not.toContain("deletedAt");
+        expect(Object.keys(result)).not.toContain("files");
+        expect(tx.auditLog.create).toHaveBeenCalledOnce();
         expect(tx.project.create).toHaveBeenCalledWith(
             expect.objectContaining({
                 data: expect.objectContaining({
@@ -152,32 +152,6 @@ describe("createProject", () => {
         );
     });
 
-    it("marks an archived project as restored and preserves its deletion timestamp", async () => {
-        const archivedAt = new Date("2026-06-27T01:00:00.000Z");
-        const existing = createProjectRecord();
-        existing.deletedAt = archivedAt;
-        tx.project.findUnique.mockResolvedValue({
-            id: existing.id,
-            programId: existing.programId,
-            deletedAt: archivedAt,
-        });
-        tx.project.update.mockResolvedValue({
-            ...existing,
-            deletedAt: null,
-        });
-
-        const result = await createProject(7, existing.name, "รายละเอียดใหม่", 3);
-
-        expect(result.origin).toBe("restored");
-        expect(result.previousDeletedAt).toBe(archivedAt);
-        expect(tx.project.update).toHaveBeenCalledWith(
-            expect.objectContaining({
-                where: { id: existing.id },
-                data: expect.objectContaining({ deletedAt: null }),
-            }),
-        );
-    });
-
     it("rejects an active duplicate instead of silently reusing its description", async () => {
         const existing = createProjectRecord();
         tx.project.findUnique.mockResolvedValue({
@@ -186,10 +160,6 @@ describe("createProject", () => {
             deletedAt: null,
         });
         tx.project.update.mockResolvedValue(existing);
-
-        const { createProjectWithAudit } = await import(
-            "@/lib/services/projectService/mutations"
-        );
 
         await expect(
             createProjectWithAudit(
@@ -205,33 +175,6 @@ describe("createProject", () => {
         expect(tx.auditLog.create).not.toHaveBeenCalled();
     });
 
-    it("marks an archived project as restored after a concurrent unique race", async () => {
-        const archivedAt = new Date("2026-06-27T01:00:00.000Z");
-        const existing = createProjectRecord();
-        existing.deletedAt = archivedAt;
-        tx.project.create.mockRejectedValue(createP2002Error());
-        mockedFindUnique.mockResolvedValue({
-            id: existing.id,
-            programId: existing.programId,
-            deletedAt: archivedAt,
-        } as never);
-        mockedProjectUpdate.mockResolvedValue({
-            ...existing,
-            deletedAt: null,
-        } as never);
-
-        const result = await createProject(7, existing.name, "รายละเอียดใหม่", 3);
-
-        expect(result.origin).toBe("restored");
-        expect(result.previousDeletedAt).toBe(archivedAt);
-        expect(mockedProjectUpdate).toHaveBeenCalledWith(
-            expect.objectContaining({
-                where: { id: existing.id },
-                data: expect.objectContaining({ deletedAt: null }),
-            }),
-        );
-    });
-
     it("does not restore an archived duplicate through create", async () => {
         const existing = createProjectRecord();
         tx.project.findUnique.mockResolvedValue({
@@ -240,10 +183,6 @@ describe("createProject", () => {
             deletedAt: new Date("2026-06-27T01:00:00.000Z"),
         });
         tx.project.update.mockResolvedValue(existing);
-
-        const { createProjectWithAudit } = await import(
-            "@/lib/services/projectService/mutations"
-        );
 
         await expect(
             createProjectWithAudit(
@@ -268,10 +207,6 @@ describe("createProject", () => {
             programId: existing.programId,
             deletedAt: null,
         } as never);
-
-        const { createProjectWithAudit } = await import(
-            "@/lib/services/projectService/mutations"
-        );
 
         await expect(
             createProjectWithAudit(

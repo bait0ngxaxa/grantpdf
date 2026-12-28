@@ -6,7 +6,6 @@ export {
     getProjectsByUserIdPaginated,
     updateProjectStatus,
     updateProjectStatusWithAudit,
-    createProject,
     createProjectWithAudit,
     updateProjectWithAudit,
     deleteProjectWithAudit,

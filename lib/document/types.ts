@@ -1,8 +1,4 @@
-import { NextResponse } from "next/server";
 import type { Prisma } from "@prisma/client";
-import type { ProjectResolutionOrigin } from "@/lib/services/projectService/types";
-
-export type { ProjectResolutionOrigin } from "@/lib/services/projectService/types";
 
 // ============================================================================
 // Document Types
@@ -37,12 +33,6 @@ export interface ProjectResult {
     description: string | null;
 }
 
-export interface ProjectResolution {
-    project: ProjectResult;
-    origin: ProjectResolutionOrigin;
-    previousDeletedAt: Date | null;
-}
-
 /**
  * DocxModule interface for docxtemplater modules (e.g., ImageModule).
  * Based on the common module pattern used by docxtemplater plugins.
@@ -60,14 +50,4 @@ export interface DocxParserOptions {
     textareaFields?: string[];
     modules?: DocxModule[];
     customNullGetter?: (part: { value: string }) => string;
-}
-
-// ============================================================================
-// Type Guards
-// ============================================================================
-
-export function isProjectError(
-    result: ProjectResolution | NextResponse,
-): result is NextResponse {
-    return result instanceof NextResponse;
 }

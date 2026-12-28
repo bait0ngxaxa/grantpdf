@@ -1,17 +1,15 @@
-import { lockFileAccess, persistStorage, StorageCommitUnknown } from "@/lib/services/filePersistence";
-import { NextResponse } from "next/server";
+import { lockFileAccess, persistStorage } from "@/lib/services/filePersistence";
 import type { Prisma } from "@prisma/client";
-import { prisma } from "@/lib/server/db";
-import { parsePositiveIntId } from "@/lib/shared/http/id";
+import { publicApiError } from "@/lib/shared/http/apiError";
 import {
-    findProjectByIdAndUser,
-    findProjectByNameAndUser,
-    createProject,
+    resolveDocumentProject,
+    type DocumentProjectTarget,
 } from "@/lib/services/projectService";
-import type { ProjectResolution, ProjectResolutionOrigin } from "./types";
 import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
 import { notifyProjectDocumentUploaded } from "@/lib/services/notificationEventService";
 import { reserveStorageQuota } from "@/lib/services/storageQuotaService";
+
+const MAX_DATABASE_ID = 2_147_483_647;
 
 interface CreateUserFileRecordInput {
     userId: number;
@@ -23,216 +21,75 @@ interface CreateUserFileRecordInput {
     transaction?: Prisma.TransactionClient;
 }
 
+interface DocumentProjectClaim {
+    userId: number;
+    /** Null when the form carries no real project name for a selected project. */
+    projectName: string | null;
+    documentTypeDescription: string;
+}
+
 /**
- * Find or create a project for document generation.
- * Uses shared projectService queries and mutations to reduce duplication.
+ * Rejects repeated fields with different values, so validation and generation
+ * cannot read different ones. Runs after the idempotency lookup to keep replay.
  */
-export async function findOrCreateProject(
-    userId: number,
-    projectName: string,
-    projectIdFromForm: string | null,
-    programId: number | null,
-    documentTypeDescription: string,
-): Promise<ProjectResolution | NextResponse> {
-    let project: {
-        id: number;
-        name: string;
-        description: string | null;
-        programId: number | null;
-    } | null = null;
-    let origin: ProjectResolutionOrigin = "existing";
-    let previousDeletedAt: Date | null = null;
-
-    if (projectIdFromForm) {
-        // Find existing project by ID
-        const projectId = parsePositiveIntId(projectIdFromForm);
-        if (projectId === null) {
-            return NextResponse.json(
-                { error: "รหัสโครงการไม่ถูกต้อง กรุณาเลือกโครงการอีกครั้ง" },
-                { status: 400 },
-            );
-        }
-
-        project = await findProjectByIdAndUser(
-            projectId,
-            userId,
+export function assertSingleValueFields(
+    formData: FormData,
+    fields: readonly string[],
+): void {
+    if (fields.some((field) => new Set(formData.getAll(field)).size > 1)) {
+        console.warn("DOCUMENT_FORM_FIELD_CONFLICT");
+        throw publicApiError(
+            400,
+            "ข้อมูลในแบบฟอร์มซ้ำและไม่ตรงกัน กรุณารีเฟรชหน้าแล้วกรอกข้อมูลอีกครั้ง",
         );
-
-        if (!project) {
-            return NextResponse.json(
-                { error: "ไม่พบโครงการหรือคุณไม่มีสิทธิ์เข้าถึงโครงการนี้" },
-                { status: 400 },
-            );
-        }
-
-        if (project.programId === null) {
-            return NextResponse.json(
-                {
-                    error: "โครงการนี้ยังไม่ได้กำหนดโครงการหลัก กรุณาให้ผู้ดูแลระบบกำหนดก่อนสร้างเอกสาร",
-                },
-                { status: 400 },
-            );
-        }
-    } else {
-        if (programId === null) {
-            return NextResponse.json(
-                { error: "กรุณาเลือกโครงการหลักก่อนสร้างเอกสาร" },
-                { status: 400 },
-            );
-        }
-
-        // Find or create project by name
-        project = await findProjectByNameAndUser(projectName, userId);
-
-        if (project?.programId === null) {
-            return NextResponse.json(
-                {
-                    error: "โครงการนี้ยังไม่ได้กำหนดโครงการหลัก กรุณาให้ผู้ดูแลระบบกำหนดก่อนสร้างเอกสาร",
-                },
-                { status: 400 },
-            );
-        }
-
-        if (!project) {
-            const newProject = await createProject(
-                userId,
-                projectName,
-                `${projectName} - ${documentTypeDescription}`,
-                programId,
-            );
-            project = {
-                id: parseInt(newProject.id),
-                name: newProject.name,
-                description: newProject.description,
-                programId: newProject.programId,
-            };
-            origin = newProject.origin;
-            previousDeletedAt = newProject.previousDeletedAt;
-        }
     }
-
-    if (!project) {
-        throw new Error("DOCUMENT_PROJECT_NOT_FOUND");
-    }
-
-    return {
-        project: {
-            id: project.id,
-            name: project.name,
-            description: project.description,
-        },
-        origin,
-        previousDeletedAt,
-    };
 }
 
-function getProjectCompensationWhere(
-    resolution: ProjectResolution,
-    userId: number,
-) {
-    return {
-        id: resolution.project.id,
-        userId,
-        deletedAt: null,
-        files: { none: {} },
-        reports: { none: {} },
-        coOwners: { none: {} },
-    };
+function readOptionalId(
+    formData: FormData,
+    key: "projectId" | "programId",
+    invalidMessage: string,
+): number | null {
+    const values = [...new Set(formData.getAll(key))].filter(
+        (value) => value !== "",
+    );
+    if (values.length === 0) return null;
+
+    const [value] = values;
+    if (
+        values.length > 1 ||
+        typeof value !== "string" ||
+        !/^\s*[1-9]\d{0,9}\s*$/.test(value) ||
+        Number(value) > MAX_DATABASE_ID
+    ) {
+        throw publicApiError(400, invalidMessage);
+    }
+    return Number(value);
 }
 
-async function deleteCreatedProject(
-    tx: Prisma.TransactionClient,
-    resolution: ProjectResolution,
-    userId: number,
-): Promise<boolean> {
-    const notificationEvents = await tx.notificationEvent.findMany({
-        where: { projectId: resolution.project.id },
-        select: { id: true },
+/**
+ * Verifies the submitted project identity without changing data. Handlers
+ * render the returned name and store the document against the same target.
+ */
+export async function resolveDocumentProjectFromForm(
+    formData: FormData,
+    claim: DocumentProjectClaim,
+): Promise<DocumentProjectTarget> {
+    return resolveDocumentProject({
+        userId: claim.userId,
+        projectId: readOptionalId(
+            formData,
+            "projectId",
+            "รหัสโครงการไม่ถูกต้อง กรุณาเลือกโครงการอีกครั้ง",
+        ),
+        programId: readOptionalId(
+            formData,
+            "programId",
+            "รหัสโครงการหลักไม่ถูกต้อง กรุณาเลือกโครงการอีกครั้ง",
+        ),
+        submittedName: claim.projectName,
+        description: `${claim.projectName?.trim() ?? ""} - ${claim.documentTypeDescription}`,
     });
-    const result = await tx.project.deleteMany({
-        where: getProjectCompensationWhere(resolution, userId),
-    });
-
-    if (result.count !== 1) return false;
-
-    if (notificationEvents.length > 0) {
-        await tx.notificationEvent.deleteMany({
-            where: {
-                id: {
-                    in: notificationEvents.map((event) => event.id),
-                },
-            },
-        });
-    }
-
-    return true;
-}
-
-async function restoreProject(
-    tx: Prisma.TransactionClient,
-    resolution: ProjectResolution,
-    userId: number,
-): Promise<boolean> {
-    if (resolution.previousDeletedAt === null) {
-        throw new Error("DOCUMENT_PROJECT_RESTORE_STATE_MISSING");
-    }
-
-    const result = await tx.project.updateMany({
-        where: getProjectCompensationWhere(resolution, userId),
-        data: {
-            deletedAt: resolution.previousDeletedAt,
-            updated_at: new Date(),
-        },
-    });
-
-    return result.count === 1;
-}
-
-export async function compensateCreatedProject(
-    resolution: ProjectResolution,
-    userId: number,
-): Promise<void> {
-    if (resolution.origin === "existing") return;
-
-    try {
-        const compensated = await prisma.$transaction(async (tx) => {
-            if (resolution.origin === "created") {
-                return deleteCreatedProject(tx, resolution, userId);
-            }
-
-            return restoreProject(tx, resolution, userId);
-        });
-
-        if (compensated) await invalidateDashboardStats([userId]);
-    } catch (error: unknown) {
-        console.error("Failed to compensate document project creation:", {
-            projectId: resolution.project.id,
-            userId,
-            error,
-        });
-    }
-}
-
-export async function withDocumentProjectCompensation<T>(
-    resolution: ProjectResolution,
-    userId: number,
-    operation: () => Promise<T>,
-): Promise<T> {
-    try {
-        return await operation();
-    } catch (error: unknown) {
-        if (!(error instanceof StorageCommitUnknown)) await compensateCreatedProject(resolution, userId);
-        throw error;
-    }
-}
-
-export function readProgramIdFromForm(formData: FormData): number | null {
-    const rawProgramId = formData.get("programId");
-    if (typeof rawProgramId !== "string" || rawProgramId.trim() === "") {
-        return null;
-    }
-
-    return parsePositiveIntId(rawProgramId);
 }
 
 /**

@@ -5,7 +5,8 @@ const mocks = vi.hoisted(() => ({
     generate: vi.fn(() => new Uint8Array([1, 2, 3])),
     saveDocumentToStorage: vi.fn(),
     saveDocumentToStorageInTransaction: vi.fn(),
-    createUserFileRecord: vi.fn(),
+    bindProject: vi.fn(),
+    record: vi.fn(),
 }));
 
 vi.mock("@/lib/document", () => ({
@@ -17,28 +18,23 @@ vi.mock("@/lib/document", () => ({
     saveDocumentToStorage: mocks.saveDocumentToStorage,
     saveDocumentToStorageInTransaction:
         mocks.saveDocumentToStorageInTransaction,
-    findOrCreateProject: vi.fn().mockResolvedValue({
-        project: { id: 10, name: "Project A", description: null },
-        origin: "existing",
-        previousDeletedAt: null,
+    assertSingleValueFields: vi.fn(),
+    resolveDocumentProjectFromForm: vi.fn().mockResolvedValue({
+        projectId: 10,
+        name: "Project A",
+        programId: 3,
+        description: "",
     }),
-    readProgramIdFromForm: vi.fn().mockReturnValue(null),
-    isProjectError: vi.fn().mockReturnValue(false),
-    createUserFileRecord: mocks.createUserFileRecord,
-    buildSuccessResponse: vi.fn((resourceId: number) =>
-        Response.json({ success: true, fileId: resourceId.toString() }),
-    ),
-    createDocumentRecordCompletion: vi.fn((idempotency) =>
-        idempotency
+    createDocumentRecorder: vi.fn((_target, _userId, idempotency) => ({
+        bindProject: mocks.bindProject,
+        record: mocks.record,
+        completion: idempotency
             ? async (tx: unknown, resourceId: number): Promise<void> =>
                   idempotency.complete(tx, resourceId, { success: true })
             : undefined,
-    ),
-    withDocumentProjectCompensation: async (
-        _resolution: unknown,
-        _userId: number,
-        operation: () => Promise<unknown>,
-    ): Promise<unknown> => operation(),
+        respond: (resourceId: number) =>
+            Response.json({ success: true, fileId: resourceId.toString() }),
+    })),
 }));
 
 vi.mock("@/lib/document/fixThaiwordUtils", () => ({
@@ -77,7 +73,7 @@ describe("contract generation transaction boundary", () => {
                 update: vi.fn().mockResolvedValue({ currentNumber: 2 }),
             },
         };
-        mocks.createUserFileRecord.mockResolvedValue({ id: 41 });
+        mocks.record.mockResolvedValue(41);
         mocks.saveDocumentToStorageInTransaction.mockImplementation(
             async (
                 createOutput,
@@ -119,16 +115,29 @@ describe("contract generation transaction boundary", () => {
         expect(mocks.render).toHaveBeenCalledWith(
             expect.objectContaining({ contractnumber: "ABS 01/2569" }),
         );
-        expect(mocks.createUserFileRecord).toHaveBeenCalledWith(
+        expect(mocks.record).toHaveBeenCalledWith(
+            transactionClient,
             expect.objectContaining({
-                originalFileName: "Contract Letter",
+                fileName: "Contract Letter",
                 fileSize: 3,
-                transaction: transactionClient,
             }),
         );
         expect(complete).toHaveBeenCalledWith(transactionClient, 41, {
             success: true,
         });
         expect(mocks.saveDocumentToStorage).not.toHaveBeenCalled();
+    });
+
+    it("allocates no contract number when the project recheck rejects", async () => {
+        mocks.bindProject.mockRejectedValueOnce(new Error("PROJECT_CHANGED"));
+
+        await expect(
+            handleContractGeneration(createContractFormData(), 7),
+        ).rejects.toThrow("PROJECT_CHANGED");
+
+        expect(
+            transactionClient.contractCounter.createMany,
+        ).not.toHaveBeenCalled();
+        expect(mocks.render).not.toHaveBeenCalled();
     });
 });

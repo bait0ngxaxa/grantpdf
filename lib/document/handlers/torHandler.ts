@@ -3,19 +3,16 @@ import {
     loadTemplate,
     createDocxRenderer,
     saveDocumentToStorage,
-    findOrCreateProject,
-    readProgramIdFromForm,
-    isProjectError,
-    createUserFileRecord,
-    buildSuccessResponse,
-    createDocumentRecordCompletion,
-    withDocumentProjectCompensation,
+    assertSingleValueFields,
+    resolveDocumentProjectFromForm,
+    createDocumentRecorder,
 } from "@/lib/document";
 import { fixThaiDistributed, normalizeRichEditorText } from "../fixThaiwordUtils";
 import { NextResponse } from "next/server";
 import { formatNumericWithCommas } from "@/lib/shared/utils";
 import {
     activitiesJsonSchema,
+    torSchema,
     normalizePhoneNumber,
     type ActivityData,
 } from "@/lib/validation/schemas";
@@ -43,6 +40,11 @@ export async function handleTorGeneration(
     userId: number,
     idempotency?: DocumentIdempotencyContext,
 ): Promise<Response> {
+    assertSingleValueFields(formData, [
+        ...Object.keys(torSchema.shape),
+        "activities",
+    ]);
+
     // Extract form fields
     const projectName = formData.get("projectName") as string;
     const owner = formData.get("owner") as string;
@@ -73,6 +75,12 @@ export async function handleTorGeneration(
     if (activities instanceof NextResponse) {
         return activities;
     }
+
+    const projectTarget = await resolveDocumentProjectFromForm(formData, {
+        userId,
+        projectName,
+        documentTypeDescription: "สร้างจากเอกสาร TOR",
+    });
 
     // Load template
     const templateBuffer = await loadTemplate("tor.docx", "blank_header.docx");
@@ -117,7 +125,7 @@ export async function handleTorGeneration(
 
     // Prepare data for template
     const processedData = {
-        projectName: fixThaiDistributed(projectName || ""),
+        projectName: fixThaiDistributed(projectTarget.name),
         owner: fixThaiDistributed(owner || ""),
         address: fixThaiDistributed(address || ""),
         email: email || "",
@@ -152,51 +160,21 @@ export async function handleTorGeneration(
         compression: "DEFLATE",
     });
 
-    // Find or create project
-    const projectResolution = await findOrCreateProject(
-        userId,
-        projectName,
-        formData.get("projectId") as string | null,
-        readProgramIdFromForm(formData),
-        "สร้างจากเอกสาร TOR",
-    );
-    if (isProjectError(projectResolution)) {
-        return projectResolution;
-    }
-
-    const completion = createDocumentRecordCompletion(
-        idempotency,
-        projectResolution.project,
-    );
-
-    // Save document + create database record (with cleanup on DB failure)
-    const { resourceId } = await withDocumentProjectCompensation(
-        projectResolution,
-        userId,
-        () =>
-            saveDocumentToStorage(
-                outputBuffer,
+    // Project changes, file record and completion commit or roll back together.
+    const recorder = createDocumentRecorder(projectTarget, userId, idempotency);
+    const { resourceId } = await saveDocumentToStorage(
+        outputBuffer,
+        fileName,
+        "docx",
+        (storagePath, tx) =>
+            recorder.record(tx, {
                 fileName,
-                "docx",
-                async (storagePath: string, tx): Promise<number> => {
-                    const savedFile = await createUserFileRecord({
-                        userId,
-                        projectId: projectResolution.project.id,
-                        originalFileName: fileName,
-                        storagePath,
-                        fileSize: outputBuffer.byteLength,
-                        extension: "docx",
-                        transaction: tx,
-                    });
-                    return savedFile.id;
-                },
-                completion,
-            ),
+                storagePath,
+                fileSize: outputBuffer.byteLength,
+                extension: "docx",
+            }),
+        recorder.completion,
     );
 
-    if (resourceId === null) {
-        throw new Error("DOCUMENT_RESOURCE_ID_REQUIRED");
-    }
-
-    return buildSuccessResponse(resourceId, projectResolution.project);
+    return recorder.respond(resourceId);
 }

@@ -40,7 +40,6 @@ export {
     getProjectSummariesByUserId,
     getUserProjectStats,
     getProjectsByUserIdPaginated,
-    findProjectByNameAndUser,
     findProjectByIdAndUser,
     getUserFilesPaginated,
     getAllFilesPaginated,
@@ -50,9 +49,15 @@ export {
 export {
     updateProjectStatus,
     updateProjectStatusWithAudit,
-    createProject,
     createProjectWithAudit,
     updateProjectWithAudit,
     deleteProjectWithAudit,
     updateProjectCoOwners,
 } from "./mutations";
+
+// Document generation
+export {
+    bindDocumentProject,
+    resolveDocumentProject,
+    type DocumentProjectTarget,
+} from "./documentProject";

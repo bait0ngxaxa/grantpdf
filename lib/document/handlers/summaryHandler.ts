@@ -4,48 +4,59 @@ import path from "path";
 import fs from "fs";
 import ExcelJS from "exceljs";
 import {
-    findOrCreateProject,
-    readProgramIdFromForm,
-    isProjectError,
-    createUserFileRecord,
     saveDocumentToStorage,
-    buildSuccessResponse,
-    createDocumentRecordCompletion,
-    withDocumentProjectCompensation,
+    assertSingleValueFields,
+    resolveDocumentProjectFromForm,
+    createDocumentRecorder,
 } from "@/lib/document";
-import { formatNumericWithCommas } from "@/lib/shared/utils";
+import { summarySchema } from "@/lib/validation/schemas";
+import {
+    formatSatangAsBahtText,
+    parseBahtToSatang,
+    satangToBahtNumber,
+} from "@/lib/shared/utils/money";
+
+const TOTAL_TEXT_FORMULA = "BAHTTEXT(M21)";
+
+function requireSatang(amount: string): bigint {
+    const satang = parseBahtToSatang(amount);
+    if (satang === null) throw new Error("SUMMARY_AMOUNT_INVALID");
+    return satang;
+}
+
+/** Reads only the original text, so inserted values are never expanded again. */
+function replacePlaceholders(
+    text: string,
+    data: Readonly<Record<string, string | number>>,
+): string {
+    return text.replace(/\{\{(\w+)\}\}/g, (placeholder, key: string) =>
+        Object.hasOwn(data, key) ? String(data[key]) : placeholder,
+    );
+}
 
 export async function handleSummaryGeneration(
     formData: FormData,
     userId: number,
     idempotency?: DocumentIdempotencyContext,
 ): Promise<Response> {
-    // Extract form fields
-    const fileName = formData.get("fileName") as string;
-    const projectName = formData.get("projectName") as string;
-    const contractNumber = formData.get("contractNumber") as string;
-    const organize = formData.get("organize") as string;
-    const projectOwner = formData.get("projectOwner") as string;
-    const projectReview = formData.get("projectReview") as string;
-    const coordinator = formData.get("coordinator") as string;
-    const projectCode = formData.get("projectCode") as string;
-    const projectActivity = formData.get("projectActivity") as string;
-    const projectNhf = formData.get("projectNhf") as string;
-    const projectCo = formData.get("projectCo") as string;
-    const month = formData.get("month") as string;
-    const timeline = formData.get("timeline") as string;
-    const sec1 = formData.get("sec1") as string;
-    const sec2 = formData.get("sec2") as string;
-    const sec3 = formData.get("sec3") as string;
-    const sum = formData.get("sum") as string;
-    const funds = formData.get("funds") as string;
+    assertSingleValueFields(formData, Object.keys(summarySchema.shape));
 
-    if (!projectName) {
+    // Everything below uses the validated values, never the raw form.
+    const parsed = summarySchema.safeParse(Object.fromEntries(formData));
+    if (!parsed.success) {
         return NextResponse.json(
-            { error: "กรุณาระบุชื่อโครงการ" },
+            { error: parsed.error.issues[0]?.message ?? "ข้อมูลไม่ถูกต้อง" },
             { status: 400 },
         );
     }
+    const data = parsed.data;
+    const { fileName } = data;
+
+    const projectTarget = await resolveDocumentProjectFromForm(formData, {
+        userId,
+        projectName: data.projectName,
+        documentTypeDescription: "สร้างจากแบบสรุปโครงการ",
+    });
 
     // Load Excel template
     const templatePath = path.join(process.cwd(), "public", "summary.xlsx");
@@ -77,53 +88,50 @@ export async function handleSummaryGeneration(
     });
 
     const templateData: Record<string, string | number> = {
-        projectName: projectName || "",
-        contractNumber: contractNumber || "",
-        organize: organize || "",
-        projectOwner: projectOwner || "",
-        projectReview: projectReview || "",
-        coordinator: coordinator || "",
-        projectCode: projectCode || "",
-        projectActivity: projectActivity || "",
-        projectNhf: projectNhf || "",
-        projectCo: projectCo || "",
-        month: month || "",
-        timeline: timeline || "",
-        sec1: formatNumericWithCommas(sec1 || ""),
-        sec2: formatNumericWithCommas(sec2 || ""),
-        sec3: formatNumericWithCommas(sec3 || ""),
-        sum: formatNumericWithCommas(sum || ""),
-        funds: funds || "",
+        projectName: projectTarget.name,
+        contractNumber: data.contractNumber,
+        organize: data.organize,
+        projectOwner: data.projectOwner,
+        projectReview: data.projectReview,
+        coordinator: data.coordinator,
+        projectCode: data.projectCode,
+        projectActivity: data.projectActivity,
+        projectNhf: data.projectNhf,
+        projectCo: data.projectCo,
+        month: data.month,
+        timeline: data.timeline,
+        sec1: data.sec1,
+        sec2: data.sec2,
+        sec3: data.sec3,
+        sum: data.sum,
+        funds: data.funds,
         currentDate: currentDate,
         currentYear: new Date().getFullYear() + 543,
     };
 
-    // Function to replace placeholders in cell values
-    const replacePlaceholders = (
-        text: string,
-        data: Record<string, string | number>,
-    ): string => {
-        if (typeof text !== "string") return text;
-
-        let result = text;
-        Object.keys(data).forEach((key) => {
-            const placeholder = `{{${key}}}`;
-            const value = String(data[key] || "");
-            const escapedPlaceholder = placeholder.replace(
-                /[.*+?^${}()|[\]\\]/g,
-                "\\$&",
-            );
-            result = result.replace(new RegExp(escapedPlaceholder, "g"), value);
-        });
-
-        return result;
-    };
+    // Numeric cells keep the template's number format and feed its formula.
+    const totalSatang = requireSatang(data.sum);
+    const amountCells = new Map([
+        ["{{sec1}}", satangToBahtNumber(requireSatang(data.sec1))],
+        ["{{sec2}}", satangToBahtNumber(requireSatang(data.sec2))],
+        ["{{sec3}}", satangToBahtNumber(requireSatang(data.sec3))],
+        ["{{sum}}", satangToBahtNumber(totalSatang)],
+    ]);
 
     // Iterate through all cells and replace placeholders
     worksheet.eachRow((_row, _rowNumber) => {
         _row.eachCell((cell, _colNumber) => {
+            // Every cell in a merged range exposes the same value, so
+            // visiting them all would expand inserted text again.
+            if (cell.isMerged && cell.master !== cell) return;
+
             if (cell.value && typeof cell.value === "string") {
                 const originalValue = cell.value;
+                const amount = amountCells.get(originalValue);
+                if (amount !== undefined) {
+                    cell.value = amount;
+                    return;
+                }
                 const newValue = replacePlaceholders(
                     originalValue,
                     templateData,
@@ -131,6 +139,12 @@ export async function handleSummaryGeneration(
                 if (originalValue !== newValue) {
                     cell.value = newValue;
                 }
+            } else if (cell.formula === TOTAL_TEXT_FORMULA) {
+                // The template caches #VALUE!, which previews would display.
+                cell.value = {
+                    formula: TOTAL_TEXT_FORMULA,
+                    result: formatSatangAsBahtText(totalSatang),
+                };
             } else if (cell.value && typeof cell.value === "object") {
                 if (
                     "richText" in cell.value &&
@@ -151,55 +165,26 @@ export async function handleSummaryGeneration(
         });
     });
 
-    // Find or create project
-    const projectResolution = await findOrCreateProject(
-        userId,
-        projectName,
-        formData.get("projectId") as string | null,
-        readProgramIdFromForm(formData),
-        "สร้างจากแบบสรุปโครงการ",
-    );
-    if (isProjectError(projectResolution)) {
-        return projectResolution;
-    }
+    workbook.calcProperties.fullCalcOnLoad = true;
 
-    const completion = createDocumentRecordCompletion(
-        idempotency,
-        projectResolution.project,
-    );
+    // Generate output before any project change is possible.
+    const outputBuffer = Buffer.from(await workbook.xlsx.writeBuffer());
 
-    // Generate output
-    const buffer = await workbook.xlsx.writeBuffer();
-    const outputBuffer = Buffer.from(buffer);
-
-    // Save document + create database record (with cleanup on DB failure)
-    const { resourceId } = await withDocumentProjectCompensation(
-        projectResolution,
-        userId,
-        () =>
-            saveDocumentToStorage(
-                outputBuffer,
+    // Project changes, file record and completion commit or roll back together.
+    const recorder = createDocumentRecorder(projectTarget, userId, idempotency);
+    const { resourceId } = await saveDocumentToStorage(
+        outputBuffer,
+        fileName,
+        "xlsx",
+        (storagePath, tx) =>
+            recorder.record(tx, {
                 fileName,
-                "xlsx",
-                async (storagePath: string, tx): Promise<number> => {
-                    const savedFile = await createUserFileRecord({
-                        userId,
-                        projectId: projectResolution.project.id,
-                        originalFileName: fileName,
-                        storagePath,
-                        fileSize: outputBuffer.byteLength,
-                        extension: "xlsx",
-                        transaction: tx,
-                    });
-                    return savedFile.id;
-                },
-                completion,
-            ),
+                storagePath,
+                fileSize: outputBuffer.byteLength,
+                extension: "xlsx",
+            }),
+        recorder.completion,
     );
 
-    if (resourceId === null) {
-        throw new Error("DOCUMENT_RESOURCE_ID_REQUIRED");
-    }
-
-    return buildSuccessResponse(resourceId, projectResolution.project);
+    return recorder.respond(resourceId);
 }

@@ -62,10 +62,9 @@ export async function PUT(
             buildAuditContext(guard.session, req),
         );
 
-        return NextResponse.json({
-            ...updatedProject,
-            id: updatedProject.id.toString(),
-        }, { headers: rateLimitResult.headers });
+        return NextResponse.json(updatedProject, {
+            headers: rateLimitResult.headers,
+        });
     } catch (error) {
         if (error instanceof Error && error.message === "PROJECT_NOT_FOUND") {
             return NextResponse.json(

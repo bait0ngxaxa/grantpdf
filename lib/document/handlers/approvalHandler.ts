@@ -8,13 +8,9 @@ import ImageModule from "docxtemplater-image-module-free";
 import {
     loadTemplate,
     saveDocumentToStorage,
-    findOrCreateProject,
-    readProgramIdFromForm,
-    isProjectError,
-    createUserFileRecord,
-    buildSuccessResponse,
-    createDocumentRecordCompletion,
-    withDocumentProjectCompensation,
+    assertSingleValueFields,
+    resolveDocumentProjectFromForm,
+    createDocumentRecorder,
 } from "@/lib/document";
 import {
     fixThaiDistributed,
@@ -35,6 +31,7 @@ import { fileTypeFromBuffer } from "file-type";
 import {
     attachmentFileIdsJsonSchema,
     attachmentsJsonSchema,
+    approvalSchema,
     normalizePhoneNumber,
 } from "@/lib/validation/schemas";
 import { SIGNATURE_UPLOAD } from "@/lib/shared/constants";
@@ -169,6 +166,11 @@ export async function handleApprovalGeneration(
     userId: number,
     idempotency?: DocumentIdempotencyContext,
 ): Promise<Response> {
+    assertSingleValueFields(formData, [
+        ...Object.keys(approvalSchema.shape),
+        "attachmentFileIds",
+    ]);
+
     // Extract form fields
     const head = formData.get("head") as string;
     const fileName = formData.get("fileName") as string;
@@ -227,6 +229,17 @@ export async function handleApprovalGeneration(
             { status: 400 },
         );
     }
+
+    // The form binds projectName to its file name field and the document never
+    // prints it, so that value is not a claim about a selected project.
+    const projectTarget = await resolveDocumentProjectFromForm(formData, {
+        userId,
+        projectName:
+            formData.get("projectId") && projectName === fileName
+                ? null
+                : projectName,
+        documentTypeDescription: "สร้างจากเอกสารขออนุมัติ",
+    });
 
     // Process signature
     let signatureImageBuffer: Buffer | null = null;
@@ -365,101 +378,74 @@ export async function handleApprovalGeneration(
         compression: "DEFLATE",
     });
 
-    // Find or create project
-    const projectResolution = await findOrCreateProject(
-        userId,
-        projectName,
-        formData.get("projectId") as string | null,
-        readProgramIdFromForm(formData),
-        "สร้างจากเอกสารขออนุมัติ",
-    );
-    if (isProjectError(projectResolution)) {
-        return projectResolution;
-    }
-
-    const completion = createDocumentRecordCompletion(
-        idempotency,
-        projectResolution.project,
-    );
+    // Project changes, file record and completion commit or roll back together.
+    const recorder = createDocumentRecorder(projectTarget, userId, idempotency);
     let resourceId: number | null = null;
     let copiedAttachments: CopiedAttachmentFiles = { files: [], paths: [] };
 
     try {
-        await withDocumentProjectCompensation(
-            projectResolution,
-            userId,
-            async () => {
-                copiedAttachments = await copyAttachmentFiles(attachmentFiles);
-                ({ resourceId } = await saveDocumentToStorage(
-                    outputBuffer,
+        copiedAttachments = await copyAttachmentFiles(attachmentFiles);
+        ({ resourceId } = await saveDocumentToStorage(
+            outputBuffer,
+            fileName,
+            "docx",
+            async (storagePath: string, tx): Promise<number> => {
+                const savedFileId = await recorder.record(tx, {
                     fileName,
-                    "docx",
-                    async (storagePath: string, tx): Promise<number> => {
-                        const savedFile = await createUserFileRecord({
-                            userId,
-                            projectId: projectResolution.project.id,
-                            originalFileName: fileName,
-                            storagePath,
-                            fileSize: outputBuffer.byteLength,
-                            extension: "docx",
-                            transaction: tx,
-                        });
+                    storagePath,
+                    fileSize: outputBuffer.byteLength,
+                    extension: "docx",
+                });
 
-                        const attachmentBytes = copiedAttachments.files.reduce(
-                            (total, file) => total + file.fileSize,
-                            0,
-                        );
-                        if (
-                            attachmentBytes > 0 &&
-                            !(await reserveStorageQuota(
-                                userId,
-                                attachmentBytes,
-                                tx,
-                            ))
-                        ) {
-                            throw new Error("STORAGE_QUOTA_EXCEEDED");
-                        }
+                const attachmentBytes = copiedAttachments.files.reduce(
+                    (total, file) => total + file.fileSize,
+                    0,
+                );
+                if (
+                    attachmentBytes > 0 &&
+                    !(await reserveStorageQuota(
+                        userId,
+                        attachmentBytes,
+                        tx,
+                    ))
+                ) {
+                    throw new Error("STORAGE_QUOTA_EXCEEDED");
+                }
 
-                        if (copiedAttachments.files.length > 0) {
-                            const sources = await tx.$queryRaw<{ id: number }[]>`
-                                SELECT id FROM UserFile WHERE userId = ${userId}
-                                AND id IN (${Prisma.join(attachmentFileIds)})
-                                AND deletion_status = ${FILE_DELETION_STATUS.ACTIVE}
-                                ORDER BY id FOR UPDATE`;
-                            if (sources.length !== new Set(attachmentFileIds).size) {
-                                throw publicApiError(409, "ไฟล์แนบไม่พร้อมใช้งาน กรุณาเลือกใหม่");
-                            }
-                            const inserted = await tx.attachmentFile.createMany({
-                                data: copiedAttachments.files.map(
-                                    (attachmentFile) => ({
-                                        fileName:
-                                            attachmentFile.originalFileName,
-                                        filePath: attachmentFile.storagePath,
-                                        fileSize: attachmentFile.fileSize,
-                                        mimeType: attachmentFile.mimeType,
-                                        userFileId: savedFile.id,
-                                    }),
-                                ),
-                            });
-                            if (inserted.count !== copiedAttachments.files.length) throw new Error("ATTACHMENT_INSERT_FAILED");
-                        }
+                if (copiedAttachments.files.length > 0) {
+                    const sources = await tx.$queryRaw<{ id: number }[]>`
+                        SELECT id FROM UserFile WHERE userId = ${userId}
+                        AND id IN (${Prisma.join(attachmentFileIds)})
+                        AND deletion_status = ${FILE_DELETION_STATUS.ACTIVE}
+                        ORDER BY id FOR UPDATE`;
+                    if (sources.length !== new Set(attachmentFileIds).size) {
+                        throw publicApiError(409, "ไฟล์แนบไม่พร้อมใช้งาน กรุณาเลือกใหม่");
+                    }
+                    const inserted = await tx.attachmentFile.createMany({
+                        data: copiedAttachments.files.map(
+                            (attachmentFile) => ({
+                                fileName:
+                                    attachmentFile.originalFileName,
+                                filePath: attachmentFile.storagePath,
+                                fileSize: attachmentFile.fileSize,
+                                mimeType: attachmentFile.mimeType,
+                                userFileId: savedFileId,
+                            }),
+                        ),
+                    });
+                    if (inserted.count !== copiedAttachments.files.length) throw new Error("ATTACHMENT_INSERT_FAILED");
+                }
 
-                        return savedFile.id;
-                    },
-                    completion,
-                ));
+                return savedFileId;
             },
-        );
+            recorder.completion,
+        ));
     } catch (error: unknown) {
         if (!(error instanceof StorageCommitUnknown)) await removeCopiedAttachmentFiles(copiedAttachments.paths);
         throw error;
     }
 
-    if (resourceId === null) {
-        throw new Error("DOCUMENT_RESOURCE_ID_REQUIRED");
-    }
-
     await invalidateDashboardStats([userId]).catch(() => console.error("FILE_CACHE_FAILED"));
 
-    return buildSuccessResponse(resourceId, projectResolution.project);
+    return recorder.respond(resourceId);
 }
