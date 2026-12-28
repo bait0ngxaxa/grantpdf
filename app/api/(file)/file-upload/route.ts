@@ -27,6 +27,10 @@ import {
 } from "@/lib/shared/constants";
 import { parsePositiveIntId } from "@/lib/shared/http/id";
 import { buildAuditContext } from "@/lib/api/requestContext";
+import {
+    refuseUnexpectedFormUser,
+    refuseUnexpectedUser,
+} from "@/lib/api/expectedUser";
 import { applyRateLimit } from "@/lib/server/rate-limit/rateLimit";
 import {
     publicErrorResponse,
@@ -95,6 +99,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             );
         }
 
+        const accountError = refuseUnexpectedUser(
+            request,
+            guard.userId,
+            rateLimitResult.headers,
+        );
+        if (accountError) return accountError;
+
         if (!getRequestIdempotencyKey(request)) {
             return validationErrorResponse(
                 IDEMPOTENCY_MESSAGES.REQUIRED_KEY,
@@ -103,6 +114,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         }
 
         const formData = await request.formData();
+        const formAccountError = refuseUnexpectedFormUser(
+            formData,
+            guard.userId,
+            rateLimitResult.headers,
+        );
+        if (formAccountError) return formAccountError;
+
         const fileEntry = formData.get("file");
         const projectIdEntry = formData.get("projectId");
 

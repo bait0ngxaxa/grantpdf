@@ -19,6 +19,7 @@ import { parsePositiveIntId } from "@/lib/shared/http/id";
 import { publicApiError } from "@/lib/shared/http/apiError";
 import { buildAuditContext } from "@/lib/api/requestContext";
 import { publicErrorResponse } from "@/lib/api/responses";
+import { refuseUnexpectedUser } from "@/lib/api/expectedUser";
 
 export async function DELETE(
     req: NextRequest,
@@ -27,6 +28,8 @@ export async function DELETE(
     try {
         const guard = await requireUserSession();
         if (isGuardError(guard)) return guard;
+        const accountError = refuseUnexpectedUser(req, guard.userId);
+        if (accountError) return accountError;
 
         const { id } = await params;
         const docId = parsePositiveIntId(id);

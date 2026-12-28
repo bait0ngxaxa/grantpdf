@@ -6,6 +6,10 @@ import {
     type DocumentIdempotencyContext,
 } from "@/lib/document";
 import { isGuardError, requireUserSession } from "@/lib/server/auth/guards";
+import {
+    refuseUnexpectedFormUser,
+    refuseUnexpectedUser,
+} from "@/lib/api/expectedUser";
 import { applyRateLimit } from "@/lib/server/rate-limit/rateLimit";
 import {
     IDEMPOTENCY_CODES,
@@ -242,6 +246,13 @@ export async function POST(
             );
         }
 
+        const accountError = refuseUnexpectedUser(
+            req,
+            userId,
+            rateLimitResult.headers,
+        );
+        if (accountError) return accountError;
+
         const { type } = await params;
         auditType = type;
 
@@ -267,15 +278,12 @@ export async function POST(
         }
 
         const formData = await req.formData();
-        // Never grants access. It only stops a form opened by one account from
-        // being sent, or sent again, after another tab changed the signed-in user.
-        const formUserId = getTextField(formData, "userId");
-        if (formUserId && formUserId !== String(userId)) {
-            return NextResponse.json(
-                { error: "บัญชีที่เข้าสู่ระบบเปลี่ยนไปแล้ว กรุณาโหลดหน้าใหม่ก่อนสร้างเอกสาร" },
-                { status: 403, headers: rateLimitResult.headers },
-            );
-        }
+        const formAccountError = refuseUnexpectedFormUser(
+            formData,
+            userId,
+            rateLimitResult.headers,
+        );
+        if (formAccountError) return formAccountError;
         const validationError = validateDocumentPayload(type, formData);
         if (validationError) {
             return validationErrorResponse(

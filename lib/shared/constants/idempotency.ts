@@ -8,6 +8,12 @@ export const IDEMPOTENCY_HEADERS = {
 } as const;
 
 /**
+ * Names the account that started an operation. The server compares it with the
+ * session and never uses it to decide who is acting.
+ */
+export const EXPECTED_USER_HEADER = "X-Expected-User-Id";
+
+/**
  * What a failure says about the operation behind the key. Clients act on these,
  * never on the HTTP status or the Thai message alone.
  */
@@ -19,6 +25,8 @@ export const IDEMPOTENCY_CODES = {
     RECOVERY_REQUIRED: "IDEMPOTENCY_RECOVERY_REQUIRED",
     /** The change may have been stored. Only the same key may be retried. */
     COMMIT_UNKNOWN: "STORAGE_COMMIT_UNKNOWN",
+    /** Refused before any work, because another account is signed in now. */
+    ACCOUNT_MISMATCH: "OPERATION_ACCOUNT_MISMATCH",
 } as const;
 
 export type IdempotencyCode =

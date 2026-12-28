@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import type * as Storage from "@/lib/server/storage";
 import { POST as uploadRoute } from "@/app/api/(file)/file-upload/route";
 import { POST as reportRoute } from "@/app/api/(user)/projects/[id]/reports/route";
+import { DELETE as deleteRoute } from "@/app/api/(user)/user-docs/[id]/route";
 import { prisma } from "@/lib/server/db";
 import { REPORT_TYPES } from "@/lib/shared/constants";
 import { createUser, injectFaults, removeFixtures, waitForStatement } from "./support";
@@ -34,6 +35,7 @@ type Kind = (typeof KINDS)[number];
 const PDF = "%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n";
 let owner = 0;
 let projectId = 0;
+let member = 0;
 
 beforeEach(async () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -41,7 +43,8 @@ beforeEach(async () => {
     session.userId = owner;
     projectId = (await prisma.project.create({ data: { userId: owner, name: randomUUID(), allowCoOwners: true } })).id;
     // Someone else has to be interested, or no notification event is stored.
-    await prisma.projectCoOwner.create({ data: { projectId, coOwnerUserId: await createUser({ role: "admin" }) } });
+    member = await createUser({ role: "admin" });
+    await prisma.projectCoOwner.create({ data: { projectId, coOwnerUserId: member } });
 });
 afterEach(async () => {
     vi.restoreAllMocks();
@@ -53,12 +56,15 @@ afterAll(async () => {
     await rm(root, { recursive: true, force: true });
 });
 
-async function send(kind: Kind, key: string = randomUUID(), content = PDF) {
+async function send(
+    kind: Kind, key: string = randomUUID(), content = PDF, headers: Record<string, string> = {}, formUserId?: string,
+) {
     const body = new FormData();
     body.set("file", new File([content], "รายงาน.pdf", { type: "application/pdf" }));
     if (kind === "upload") body.set("projectId", String(projectId));
     else body.set("reportType", REPORT_TYPES.PROGRESS);
-    const request = new NextRequest("http://localhost/api", { method: "POST", headers: { "idempotency-key": key }, body });
+    if (formUserId !== undefined) body.set("userId", formUserId);
+    const request = new NextRequest("http://localhost/api", { method: "POST", headers: { "idempotency-key": key, ...headers }, body });
     const response = kind === "upload"
         ? await uploadRoute(request)
         : await reportRoute(request, { params: Promise.resolve({ id: String(projectId) }) });
@@ -80,6 +86,21 @@ async function state() {
     ]);
     return { files, reports, bytes: Number(account.storageUsedBytes), events, records, stored: stored.flat().length };
 }
+/** Everything a refused request must leave alone, for every account on the project. */
+async function everything() {
+    const actorUserId = { in: [owner, member] };
+    return {
+        ...(await state()),
+        allFiles: await prisma.userFile.count({ where: { projectId } }),
+        allReports: await prisma.projectReport.count({ where: { projectId } }),
+        accounts: await prisma.user.findMany({
+            where: { id: actorUserId }, orderBy: { id: "asc" }, select: { storageUsedBytes: true },
+        }),
+        allRecords: await prisma.documentIdempotency.count({ where: { userId: actorUserId } }),
+        memberAudits: await prisma.auditLog.count({ where: { actorUserId: member } }),
+    };
+}
+const expecting = (id: number) => ({ "x-expected-user-id": String(id) });
 const once = (kind: Kind, times = 1) => ({
     files: times, reports: kind === "report" ? times : 0, bytes: PDF.length * times, events: times, records: times, stored: times,
 });
@@ -143,4 +164,72 @@ describe.each(KINDS)("%s", (kind) => {
         });
         expect((await state()).files).toBe(1);
     });
+
+    it("refuses another authorized account's retry, then replays for the original account", async () => {
+        const key = randomUUID();
+        const original = await send(kind, key, PDF, expecting(owner));
+        expect(original.status).toBe(200);
+        const before = await everything();
+
+        session.userId = member;
+        expect(await send(kind, key, PDF, expecting(owner))).toMatchObject({
+            status: 403, outcome: "OPERATION_ACCOUNT_MISMATCH", body: { code: "OPERATION_ACCOUNT_MISMATCH" },
+        });
+        expect(await everything()).toEqual(before);
+
+        session.userId = owner;
+        expect(await send(kind, key, PDF, expecting(owner))).toMatchObject({
+            status: 200, replayed: "true", body: original.body,
+        });
+    });
+
+    it.each([
+        ["malformed", 400, () => ({ "x-expected-user-id": `${member}abc` })],
+        ["decimal", 400, () => ({ "x-expected-user-id": `${member}.0` })],
+        ["zero-padded", 400, () => ({ "x-expected-user-id": `0${member}` })],
+        ["negative", 400, () => ({ "x-expected-user-id": `-${member}` })],
+        ["empty", 400, () => ({ "x-expected-user-id": "" })],
+        ["repeated", 400, () => ({ "x-expected-user-id": `${member}, ${member}` })],
+        ["unsafe", 400, () => ({ "x-expected-user-id": "9007199254740993" })],
+        ["conflicting", 403, () => expecting(member), () => String(owner)],
+        ["form-only mismatched", 403, () => ({}), () => String(owner)],
+    ] as [string, number, () => Record<string, string>, (() => string)?][])(
+        "refuses a %s identity without side effects", async (_name, status, headers, formUserId) => {
+            session.userId = member;
+            const before = await everything();
+            expect(await send(kind, undefined, PDF, headers(), formUserId?.())).toMatchObject({ status });
+            expect(await everything()).toEqual(before);
+        },
+    );
+
+    it("accepts a co-owner acting as themselves and clients without the header", async () => {
+        session.userId = member;
+        expect((await send(kind, undefined, PDF, expecting(member))).status).toBe(200);
+        expect((await send(kind)).status).toBe(200);
+        expect(await prisma.userFile.count({ where: { projectId, userId: member } })).toBe(2);
+    });
+
+    it("lets a request that began without the header finish with it, under the same hash", async () => {
+        const key = randomUUID();
+        expect((await send(kind, key)).status).toBe(200);
+        expect(await send(kind, key, PDF, expecting(owner))).toMatchObject({ status: 200, replayed: "true" });
+        expect(await state()).toEqual(once(kind));
+    });
 });
+
+it.each([["another account", () => member], ["the owner, for another account's cleanup", () => owner]])(
+    "does not delete an attachment for %s", async (_name, actor) => {
+        const { body } = await send("upload");
+        const { fileId } = body as { fileId: string };
+        const before = await everything();
+        session.userId = actor();
+        const expected = actor() === owner ? member : owner;
+        const response = await deleteRoute(
+            new NextRequest("http://localhost/api", { method: "DELETE", headers: expecting(expected) }),
+            { params: Promise.resolve({ id: fileId }) },
+        );
+        expect(response.status).toBe(403);
+        expect(await response.json()).toMatchObject({ code: "OPERATION_ACCOUNT_MISMATCH" });
+        expect(await everything()).toEqual(before);
+    },
+);

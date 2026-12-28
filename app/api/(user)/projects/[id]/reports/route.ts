@@ -23,6 +23,10 @@ import {
     validateDetectedFileMime,
 } from "@/lib/server/storage";
 import { parsePositiveIntId } from "@/lib/shared/http/id";
+import {
+    refuseUnexpectedFormUser,
+    refuseUnexpectedUser,
+} from "@/lib/api/expectedUser";
 import { applyRateLimit } from "@/lib/server/rate-limit/rateLimit";
 import { logAudit } from "@/lib/server/audit/auditLog";
 import { publicApiError } from "@/lib/shared/http/apiError";
@@ -201,6 +205,13 @@ export async function POST(
             );
         }
 
+        const accountError = refuseUnexpectedUser(
+            req,
+            guard.userId,
+            rateLimitResult.headers,
+        );
+        if (accountError) return accountError;
+
         if (!getRequestIdempotencyKey(req)) {
             return validationErrorResponse(
                 IDEMPOTENCY_MESSAGES.REQUIRED_KEY,
@@ -210,6 +221,13 @@ export async function POST(
 
         const projectId = await resolveProjectId(context);
         const formData = await req.formData();
+        const formAccountError = refuseUnexpectedFormUser(
+            formData,
+            guard.userId,
+            rateLimitResult.headers,
+        );
+        if (formAccountError) return formAccountError;
+
         const fileEntry = formData.get("file");
         if (!(fileEntry instanceof File)) {
             throw publicApiError(400, "กรุณาเลือกไฟล์รายงาน");

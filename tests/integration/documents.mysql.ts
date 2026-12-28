@@ -117,13 +117,14 @@ function form(type: DocumentType, fields: Fields): FormData {
 }
 async function generate(
     type: DocumentType, fields: Fields, key: string = randomUUID(), repeated: [string, string][] = [],
+    headers: Record<string, string> = {},
 ) {
     const body = form(type, fields);
     for (const [name, value] of repeated) body.append(name, value);
     const response = await generateRoute(
         new Request(`http://localhost/api/generate/${type}`, {
             method: "POST",
-            headers: { "idempotency-key": key },
+            headers: { "idempotency-key": key, ...headers },
             body,
         }),
         { params: Promise.resolve({ type }) },
@@ -500,6 +501,32 @@ it.each(TYPES)("replays a committed %s document whose response was lost", async 
     const changed = await generate(type, { ...fields, fileName: "อื่น" }, key);
     expect([changed.status, outcome(changed)]).toEqual([409, "IDEMPOTENCY_PAYLOAD_MISMATCH"]);
     expect(await state()).toEqual(before);
+});
+
+it.each(TYPES)("never moves a lost %s to another account of the same project", async (type) => {
+    const { id } = await project("โครงการร่วม");
+    const member = await user();
+    await share(id, member);
+    const key = randomUUID();
+    const fields = { projectId: String(id), projectName: "โครงการร่วม" };
+    const send = (expected: string, extra: Fields = {}) =>
+        generate(type, { ...fields, ...extra }, key, [], { "x-expected-user-id": expected });
+    loseCommitResponse();
+    expect((await send(String(owner))).status).toBe(503);
+
+    session.userId = member;
+    const refused = await expectRejectedWithoutChange(403, () => send(String(owner)));
+    expect(outcome(refused)).toBe("OPERATION_ACCOUNT_MISMATCH");
+    expect(JSON.parse(refused.text)).toMatchObject({ code: "OPERATION_ACCOUNT_MISMATCH" });
+    await expectRejectedWithoutChange(403, () => send(String(member), { userId: String(owner) }));
+    await expectRejectedWithoutChange(403, () => generate(type, { ...fields, userId: String(member) }, key, [["userId", String(owner)]]));
+    await expectRejectedWithoutChange(400, () => send(`${member}.5`));
+    expect(await prisma.documentIdempotency.count({ where: { userId: member } })).toBe(0);
+
+    session.userId = owner;
+    expect((await send(String(owner))).headers.get("Idempotent-Replayed")).toBe("true");
+    session.userId = member;
+    expect((await generate(type, fields, randomUUID(), [], { "x-expected-user-id": String(member) })).status).toBe(200);
 });
 
 it("gives independent contracts with identical content their own numbers", async () => {
