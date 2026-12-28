@@ -3,6 +3,7 @@ import {
     loadTemplate,
     createDocxRenderer,
     saveDocumentToStorage,
+    assertSingleValueFields,
     resolveDocumentProjectFromForm,
     createDocumentRecorder,
 } from "@/lib/document";
@@ -11,6 +12,7 @@ import { NextResponse } from "next/server";
 import { formatNumericWithCommas } from "@/lib/shared/utils";
 import {
     activitiesJsonSchema,
+    torSchema,
     normalizePhoneNumber,
     type ActivityData,
 } from "@/lib/validation/schemas";
@@ -38,6 +40,11 @@ export async function handleTorGeneration(
     userId: number,
     idempotency?: DocumentIdempotencyContext,
 ): Promise<Response> {
+    assertSingleValueFields(formData, [
+        ...Object.keys(torSchema.shape),
+        "activities",
+    ]);
+
     // Extract form fields
     const projectName = formData.get("projectName") as string;
     const owner = formData.get("owner") as string;

@@ -33,6 +33,7 @@ vi.mock("fs", () => ({ default: { existsSync: mocks.existsSync } }));
 vi.mock("exceljs", () => ({
     default: {
         Workbook: class {
+            calcProperties = {};
             xlsx = { readFile: mocks.readFile, writeBuffer: mocks.writeBuffer };
             getWorksheet(): { eachRow: () => void } {
                 return { eachRow: (): void => undefined };

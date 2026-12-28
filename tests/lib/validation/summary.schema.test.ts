@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import { validateSummary } from "@/lib/validation/documentValidators/validateSummary";
 import { summarySchema, type SummaryData } from "@/lib/validation/schemas";
 import { initialSummaryData } from "@/config/initialData";
+import {
+    formatSatangAsBahtText,
+    satangToBahtNumber,
+} from "@/lib/shared/utils/money";
 
 function summary(sec1: string, sec2: string, sec3: string, sum: string): SummaryData {
     const text = Object.fromEntries(
@@ -49,5 +53,20 @@ describe("summary amounts", () => {
             const { errors } = validateSummary(summary(sec1, sec2, sec3, sum));
             expect(Object.keys(errors)).toEqual([["sec1", "sec2", "sec3", "sum"][index]]);
         }
+    });
+});
+
+describe("amounts written to Excel", () => {
+    // Expected words were read from BAHTTEXT in Microsoft Excel 16.
+    it.each([
+        ["0", 0, "ศูนย์บาทถ้วน"],
+        ["1", 0.01, "หนึ่งสตางค์"],
+        ["21", 0.21, "ยี่สิบเอ็ดสตางค์"],
+        ["30000000", 300000, "สามแสนบาทถ้วน"],
+        ["841200142614811", 8412001426148.11, "แปดล้านสี่แสนหนึ่งหมื่นสองพันเอ็ดล้านสี่แสนสองหมื่นหกพันหนึ่งร้อยสี่สิบแปดบาทสิบเอ็ดสตางค์"],
+        ["999999999999999", 9999999999999.99, "เก้าล้านเก้าแสนเก้าหมื่นเก้าพันเก้าร้อยเก้าสิบเก้าล้านเก้าแสนเก้าหมื่นเก้าพันเก้าร้อยเก้าสิบเก้าบาทเก้าสิบเก้าสตางค์"],
+    ])("converts %s satang", (satang, number, text) => {
+        expect(satangToBahtNumber(BigInt(satang))).toBe(number);
+        expect(formatSatangAsBahtText(BigInt(satang))).toBe(text);
     });
 });

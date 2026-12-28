@@ -28,6 +28,23 @@ interface DocumentProjectClaim {
     documentTypeDescription: string;
 }
 
+/**
+ * Rejects repeated fields with different values, so validation and generation
+ * cannot read different ones. Runs after the idempotency lookup to keep replay.
+ */
+export function assertSingleValueFields(
+    formData: FormData,
+    fields: readonly string[],
+): void {
+    if (fields.some((field) => new Set(formData.getAll(field)).size > 1)) {
+        console.warn("DOCUMENT_FORM_FIELD_CONFLICT");
+        throw publicApiError(
+            400,
+            "ข้อมูลในแบบฟอร์มซ้ำและไม่ตรงกัน กรุณารีเฟรชหน้าแล้วกรอกข้อมูลอีกครั้ง",
+        );
+    }
+}
+
 function readOptionalId(
     formData: FormData,
     key: "projectId" | "programId",

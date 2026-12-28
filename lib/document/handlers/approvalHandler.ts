@@ -8,6 +8,7 @@ import ImageModule from "docxtemplater-image-module-free";
 import {
     loadTemplate,
     saveDocumentToStorage,
+    assertSingleValueFields,
     resolveDocumentProjectFromForm,
     createDocumentRecorder,
 } from "@/lib/document";
@@ -30,6 +31,7 @@ import { fileTypeFromBuffer } from "file-type";
 import {
     attachmentFileIdsJsonSchema,
     attachmentsJsonSchema,
+    approvalSchema,
     normalizePhoneNumber,
 } from "@/lib/validation/schemas";
 import { SIGNATURE_UPLOAD } from "@/lib/shared/constants";
@@ -164,6 +166,11 @@ export async function handleApprovalGeneration(
     userId: number,
     idempotency?: DocumentIdempotencyContext,
 ): Promise<Response> {
+    assertSingleValueFields(formData, [
+        ...Object.keys(approvalSchema.shape),
+        "attachmentFileIds",
+    ]);
+
     // Extract form fields
     const head = formData.get("head") as string;
     const fileName = formData.get("fileName") as string;

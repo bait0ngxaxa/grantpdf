@@ -112,12 +112,16 @@ function form(type: DocumentType, fields: Fields): FormData {
     for (const [key, value] of Object.entries(values)) data.set(key, value);
     return data;
 }
-async function generate(type: DocumentType, fields: Fields, key: string = randomUUID()) {
+async function generate(
+    type: DocumentType, fields: Fields, key: string = randomUUID(), repeated: [string, string][] = [],
+) {
+    const body = form(type, fields);
+    for (const [name, value] of repeated) body.append(name, value);
     const response = await generateRoute(
         new Request(`http://localhost/api/generate/${type}`, {
             method: "POST",
             headers: { "idempotency-key": key },
-            body: form(type, fields),
+            body,
         }),
         { params: Promise.resolve({ type }) },
     );
@@ -240,7 +244,8 @@ it("rejects name conflicts and strangers without an audit record", async () => {
 
 it("writes the validated amounts into the workbook and replays without a second file", async () => {
     const key = randomUUID();
-    const fields = { projectName: "โครงการ $& ใหม่", programId: String(programId), sec1: "0.10", sec2: "0.20", sec3: "1,000", sum: "1000.30" };
+    const projectName = "โครงการ $& $1 {{sum}} {{projectOwner}} {{ไทย}} {ใหม่}";
+    const fields = { projectName, programId: String(programId), sec1: "0.10", sec2: "0.20", sec3: "1,000", sum: "1000.30" };
     const first = await generate("summary", fields, key);
     expect(first.status, first.text).toBe(200);
     const [name] = await files();
@@ -248,10 +253,13 @@ it("writes the validated amounts into the workbook and replays without a second 
     await workbook.xlsx.readFile(join(root, "documents", name));
     const sheet = workbook.getWorksheet(1);
     expect(["J9", "M16", "M17", "M18", "M21"].map((cell) => sheet?.getCell(cell).value)).toEqual([
-        "โครงการ $& ใหม่", "0.10", "0.20", "1,000", "1,000.30",
+        projectName, 0.1, 0.2, 1000, 1000.3,
     ]);
     expect(sheet?.getCell("M21").numFmt).toContain("#,##0.00");
-    expect(sheet?.getCell("Z21").formula).toBe("BAHTTEXT(M21)");
+    expect(sheet?.getCell("M21").type).toBe(ExcelJS.ValueType.Number);
+    expect(sheet?.getCell("Z21").value).toEqual({
+        formula: "BAHTTEXT(M21)", result: "หนึ่งพันบาทสามสิบสตางค์",
+    });
     const before = await state();
     expect(before).toMatchObject({ stored: 1, completed: 1 });
     expect(before.projects).toHaveLength(1);
@@ -271,15 +279,34 @@ it.each(["350000", "300000.01", "-300000", "3e5", "300,00"])("rejects total %s w
 it("still replays a request completed before the stricter amount rules", async () => {
     const fields = { projectName: "เก่า", programId: String(programId), sum: "1" };
     const idempotencyKey = randomUUID();
+    const repeated: [string, string][] = [["sum", "300000"]];
+    const original = form("summary", fields);
+    for (const [name, value] of repeated) original.append(name, value);
     await prisma.documentIdempotency.create({
         data: {
             userId: owner, documentType: "summary", idempotencyKey, status: "completed", responseStatus: 200,
-            requestHash: await createDocumentRequestHash(form("summary", fields)),
+            requestHash: await createDocumentRequestHash(original),
             responseBody: { success: true, fileId: "77" },
         },
     });
-    const result = await expectRejectedWithoutChange(200, () => generate("summary", fields, idempotencyKey));
+    const result = await expectRejectedWithoutChange(200, () => generate("summary", fields, idempotencyKey, repeated));
     expect(JSON.parse(result.text)).toEqual({ success: true, fileId: "77" });
+});
+
+it.each([
+    ["summary", "sum", "350000"], ["summary", "projectOwner", "อื่น"], ["tor", "projectName", "อื่น"],
+    ["tor", "activities", "[ ]"], ["approval", "attachmentFileIds", "[ ]"], ["contract", "cost", "2"], ["formproject", "goal", "อื่น"],
+] as const)("rejects conflicting %s values for %s", async (type, field, value) => {
+    const fields = { projectName: "ใหม่", programId: String(programId) };
+    const result = await expectRejectedWithoutChange(400, () => generate(type, fields, randomUUID(), [[field, value]]));
+    expect(result.text).toContain("ซ้ำและไม่ตรงกัน");
+});
+
+it("accepts identical repeats and repeated contract numbers", async () => {
+    const fields = { projectName: "ใหม่", programId: String(programId) };
+    expect((await generate("summary", fields, randomUUID(), [["sec1", "100,000"]])).status).toBe(200);
+    expect((await generate("contract", fields, randomUUID(), [["contractnumber", "DMR"]])).status).toBe(200);
+    expect((await state()).contracts).toEqual([{ currentNumber: 2 }]);
 });
 
 it.each(TYPES)("enforces the selected project identity for %s", async (type) => {

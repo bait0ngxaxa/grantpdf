@@ -4,18 +4,21 @@ import {
     loadTemplate,
     createDocxRenderer,
     saveDocumentToStorage,
+    assertSingleValueFields,
     resolveDocumentProjectFromForm,
     createDocumentRecorder,
 } from "@/lib/document";
 import { fixThaiDistributed, normalizeRichEditorText } from "../fixThaiwordUtils";
 import { formatNumericWithCommas } from "@/lib/shared/utils";
-import { normalizePhoneNumber } from "@/lib/validation/schemas";
+import { formProjectSchema, normalizePhoneNumber } from "@/lib/validation/schemas";
 
 export async function handleFormProjectGeneration(
     formData: FormData,
     userId: number,
     idempotency?: DocumentIdempotencyContext,
 ): Promise<Response> {
+    assertSingleValueFields(formData, Object.keys(formProjectSchema.shape));
+
     // Extract form fields
     const projectName = formData.get("projectName") as string;
     const fileName = formData.get("fileName") as string;

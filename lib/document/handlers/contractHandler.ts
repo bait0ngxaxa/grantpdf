@@ -4,13 +4,19 @@ import {
     loadTemplate,
     createDocxRenderer,
     saveDocumentToStorageInTransaction,
+    assertSingleValueFields,
     resolveDocumentProjectFromForm,
     createDocumentRecorder,
 } from "@/lib/document";
 import { fixThaiDistributed, normalizeRichEditorText } from "../fixThaiwordUtils";
 import { formatNumericWithCommas } from "@/lib/shared/utils";
+import { contractSchema } from "@/lib/validation/schemas";
 import { getNextContractNumber } from "./contractNumber";
 
+// Repeated contractnumber values are supported: the first non-empty one is used.
+const SINGLE_VALUE_FIELDS = Object.keys(contractSchema.shape).filter(
+    (field) => field !== "contractnumber",
+);
 const AUTO_CONTRACT_TYPES = new Set(["ABS", "DMR", "SIP"]);
 
 export async function handleContractGeneration(
@@ -18,6 +24,8 @@ export async function handleContractGeneration(
     userId: number,
     idempotency?: DocumentIdempotencyContext,
 ): Promise<Response> {
+    assertSingleValueFields(formData, SINGLE_VALUE_FIELDS);
+
     // Extract form fields
     const fileName = formData.get("fileName") as string;
     const projectName = formData.get("projectName") as string;

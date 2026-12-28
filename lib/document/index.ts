@@ -26,6 +26,7 @@ export {
 
 // Project Service
 export {
+    assertSingleValueFields,
     createUserFileRecord,
     resolveDocumentProjectFromForm,
 } from "./projectService";

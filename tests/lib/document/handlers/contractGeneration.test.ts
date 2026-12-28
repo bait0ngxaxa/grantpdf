@@ -18,6 +18,7 @@ vi.mock("@/lib/document", () => ({
     saveDocumentToStorage: mocks.saveDocumentToStorage,
     saveDocumentToStorageInTransaction:
         mocks.saveDocumentToStorageInTransaction,
+    assertSingleValueFields: vi.fn(),
     resolveDocumentProjectFromForm: vi.fn().mockResolvedValue({
         projectId: 10,
         name: "Project A",
