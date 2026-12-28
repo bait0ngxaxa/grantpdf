@@ -21,6 +21,7 @@ function sanitizeUserProjects(projects: RawProject[]): AdminProject[] {
         description: project.description || undefined,
         status: project.status,
         statusNote: project.statusNote || undefined,
+        version: project.version,
         programId: project.programId?.toString(),
         programName: (project as unknown as { program?: { name: string } | null })
             .program?.name,

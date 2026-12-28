@@ -10,6 +10,7 @@ import { useUserData } from "../hooks/useUserData";
 import type { Project } from "@/type";
 import type { LatestProject } from "@/type/models";
 import type { UserProjectStats } from "../hooks/useUserData";
+import type { ProjectToDelete } from "../hooks/useDashboardActions";
 import { useDashboardUI } from "./DashboardUIContext";
 import { USER_DASHBOARD_TAB } from "@/lib/shared/constants";
 
@@ -32,8 +33,10 @@ interface ProjectDataContextType {
     mutate: () => Promise<void>;
     fileToDelete: string | null;
     setFileToDelete: React.Dispatch<React.SetStateAction<string | null>>;
-    projectToDelete: string | null;
-    setProjectToDelete: React.Dispatch<React.SetStateAction<string | null>>;
+    projectToDelete: ProjectToDelete | null;
+    setProjectToDelete: React.Dispatch<
+        React.SetStateAction<ProjectToDelete | null>
+    >;
     projectToEdit: Project | null;
     setProjectToEdit: React.Dispatch<React.SetStateAction<Project | null>>;
     editProjectName: string;
@@ -87,7 +90,8 @@ export function ProjectDataProvider({
     });
 
     const [fileToDelete, setFileToDelete] = useState<string | null>(null);
-    const [projectToDelete, setProjectToDelete] = useState<string | null>(null);
+    const [projectToDelete, setProjectToDelete] =
+        useState<ProjectToDelete | null>(null);
     const [projectToEdit, setProjectToEdit] = useState<Project | null>(null);
     const [editProjectName, setEditProjectName] = useState("");
     const [editProjectDescription, setEditProjectDescription] = useState("");

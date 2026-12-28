@@ -149,6 +149,8 @@ docker compose -f docker-compose.prod.yml ps
 
 ## อัปเดต release
 
+รุ่นที่เพิ่ม `Project.version` ต้องหยุดทุก instance ก่อนติดตั้ง ทำตาม[คู่มือการบันทึกโครงการพร้อมกัน](../docs/operations/project-concurrency-and-report-integrity.md#ติดตั้ง)
+
 สำรองฐานข้อมูลและ `storage/` ก่อน แล้วจึง:
 
 ```bash

@@ -6,34 +6,29 @@ vi.mock("@/lib/server/auth/guards", () => ({
     isGuardError: vi.fn(),
 }));
 
-vi.mock("@/lib/server/audit/auditLog", () => ({
-    logAudit: vi.fn(),
-}));
-
 vi.mock("@/lib/services/projectService", () => ({
-    updateProjectCoOwners: vi.fn(),
+    updateAdminProjectWithAudit: vi.fn(),
 }));
 
 vi.mock("@/lib/services/userService", () => ({
     getCoOwnerUserOptions: vi.fn(),
 }));
 
-import { logAudit } from "@/lib/server/audit/auditLog";
 import { requireAdminSession, isGuardError } from "@/lib/server/auth/guards";
 import {
-    updateProjectCoOwners,
+    updateAdminProjectWithAudit,
 } from "@/lib/services/projectService";
+import { publicApiError } from "@/lib/shared/http/apiError";
 import { getCoOwnerUserOptions } from "@/lib/services/userService";
 import {
     GET,
     PUT,
 } from "@/app/api/(admin)/admin/project-co-owners/route";
 
-const mockedLogAudit = vi.mocked(logAudit);
 const mockedRequireAdminSession = vi.mocked(requireAdminSession);
 const mockedIsGuardError = vi.mocked(isGuardError);
 const mockedGetCoOwnerUserOptions = vi.mocked(getCoOwnerUserOptions);
-const mockedUpdateProjectCoOwners = vi.mocked(updateProjectCoOwners);
+const mockedUpdate = vi.mocked(updateAdminProjectWithAudit);
 
 describe("admin project co-owners route", () => {
     beforeEach(() => {
@@ -76,16 +71,20 @@ describe("admin project co-owners route", () => {
     });
 
     it("updates project co-owners with actor id from session", async () => {
-        mockedUpdateProjectCoOwners.mockResolvedValue({
-            allowCoOwners: true,
-            coOwners: [
-                {
-                    id: "2",
-                    name: "แอดมินร่วม",
-                    email: "co@test.com",
-                },
-            ],
-        });
+        mockedUpdate.mockResolvedValue({
+            changed: true,
+            project: {
+                version: 4,
+                allowCoOwners: true,
+                coOwners: [
+                    {
+                        id: "2",
+                        name: "แอดมินร่วม",
+                        email: "co@test.com",
+                    },
+                ],
+            },
+        } as never);
 
         const request = new Request(
             "http://localhost/api/admin/project-co-owners",
@@ -94,6 +93,7 @@ describe("admin project co-owners route", () => {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     projectId: 10,
+                    expectedVersion: 3,
                     allowCoOwners: true,
                     coOwnerUserIds: [2],
                 }),
@@ -104,20 +104,16 @@ describe("admin project co-owners route", () => {
         const body = await response.json();
 
         expect(response.status).toBe(200);
-        expect(mockedUpdateProjectCoOwners).toHaveBeenCalledWith({
-            projectId: 10,
-            allowCoOwners: true,
-            coOwnerUserIds: [2],
-            assignedById: 1,
-        });
-        expect(mockedLogAudit).toHaveBeenCalledWith(
-            "ADMIN_PROJECT_CO_OWNER_UPDATE",
-            "1",
-            expect.objectContaining({
-                targetType: "project",
-                targetId: "10",
-            }),
+        expect(mockedUpdate).toHaveBeenCalledWith(
+            {
+                projectId: 10,
+                expectedVersion: 3,
+                allowCoOwners: true,
+                coOwnerUserIds: [2],
+            },
+            expect.objectContaining({ actorUserId: "1" }),
         );
+        expect(body).toMatchObject({ allowCoOwners: true, version: 4 });
         expect(body.message).toBe("อัปเดตเจ้าของร่วมโครงการสำเร็จ");
     });
 
@@ -129,6 +125,7 @@ describe("admin project co-owners route", () => {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     projectId: 10,
+                    expectedVersion: 3,
                     allowCoOwners: true,
                     coOwnerUserIds: [0],
                 }),
@@ -140,7 +137,7 @@ describe("admin project co-owners route", () => {
 
         expect(response.status).toBe(400);
         expect(body.error).toBe("รหัสผู้ใช้ไม่ถูกต้อง");
-        expect(mockedUpdateProjectCoOwners).not.toHaveBeenCalled();
+        expect(mockedUpdate).not.toHaveBeenCalled();
     });
 
     it("returns 400 when co-owners are enabled without selected admins", async () => {
@@ -151,6 +148,7 @@ describe("admin project co-owners route", () => {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     projectId: 10,
+                    expectedVersion: 3,
                     allowCoOwners: true,
                     coOwnerUserIds: [],
                 }),
@@ -162,12 +160,12 @@ describe("admin project co-owners route", () => {
 
         expect(response.status).toBe(400);
         expect(body.error).toBe("กรุณาเลือกเจ้าของร่วมอย่างน้อย 1 คน");
-        expect(mockedUpdateProjectCoOwners).not.toHaveBeenCalled();
+        expect(mockedUpdate).not.toHaveBeenCalled();
     });
 
     it("returns 400 when service rejects an unknown co-owner user", async () => {
-        mockedUpdateProjectCoOwners.mockRejectedValue(
-            new Error("INVALID_CO_OWNER_USER"),
+        mockedUpdate.mockRejectedValue(
+            publicApiError(400, "เลือกได้เฉพาะผู้ใช้ที่มีอยู่ในระบบเท่านั้น"),
         );
 
         const request = new Request(
@@ -177,6 +175,7 @@ describe("admin project co-owners route", () => {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     projectId: 10,
+                    expectedVersion: 3,
                     allowCoOwners: true,
                     coOwnerUserIds: [4],
                 }),
@@ -190,8 +189,8 @@ describe("admin project co-owners route", () => {
         expect(body.error).toBe("เลือกได้เฉพาะผู้ใช้ที่มีอยู่ในระบบเท่านั้น");
     });
 
-    it("returns 404 without a success audit when the project is archived", async () => {
-        mockedUpdateProjectCoOwners.mockRejectedValue(
+    it("returns 404 when the project is archived", async () => {
+        mockedUpdate.mockRejectedValue(
             new Error("PROJECT_NOT_FOUND"),
         );
 
@@ -202,6 +201,7 @@ describe("admin project co-owners route", () => {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     projectId: 10,
+                    expectedVersion: 3,
                     allowCoOwners: true,
                     coOwnerUserIds: [4],
                 }),
@@ -211,6 +211,20 @@ describe("admin project co-owners route", () => {
         const response = await PUT(request);
 
         expect(response.status).toBe(404);
-        expect(mockedLogAudit).not.toHaveBeenCalled();
+    });
+
+    it("refuses the older request without a version", async () => {
+        const response = await PUT(
+            new Request("http://localhost/api/admin/project-co-owners", {
+                method: "PUT",
+                body: JSON.stringify({
+                    projectId: 10,
+                    allowCoOwners: false,
+                    coOwnerUserIds: [],
+                }),
+            }),
+        );
+        expect(response.status).toBe(400);
+        expect(mockedUpdate).not.toHaveBeenCalled();
     });
 });

@@ -1,6 +1,7 @@
 import { z } from "zod";
-import { REPORT_STATUS, REPORT_TYPES } from "@/lib/shared/constants";
+import { REPORT_REVIEW_STATUSES, REPORT_TYPES } from "@/lib/shared/constants";
 import { PROJECT_REPORT_NOTE_MAX_LENGTH } from "../constants";
+import { databaseIdSchema } from "./shared";
 
 export const projectReportSchema = z.object({
     reportType: z.enum([
@@ -18,12 +19,10 @@ export const projectReportSchema = z.object({
 });
 
 export const updateProjectReportStatusSchema = z.object({
-    reportId: z.coerce.number().int().positive("รหัสรายงานไม่ถูกต้อง"),
-    status: z.enum([
-        REPORT_STATUS.PENDING_REVIEW,
-        REPORT_STATUS.NEEDS_REVISION,
-        REPORT_STATUS.APPROVED,
-    ]),
+    reportId: databaseIdSchema("รหัสรายงานไม่ถูกต้อง"),
+    status: z.enum(REPORT_REVIEW_STATUSES, {
+        message: "ผลตรวจต้องเป็นอนุมัติแล้วหรือต้องแก้ไขเท่านั้น",
+    }),
     adminNote: z
         .string()
         .trim()

@@ -1,8 +1,10 @@
 import { prisma } from "@/lib/server/db";
+import { PROJECT_MUTATION_SELECT, toProjectMutationResult } from "./mutationShared";
 import {
     buildProjectAccessWhere,
     buildProjectMemberAccessWhere,
 } from "./projectAccess";
+import type { ProjectMutationResult } from "./types";
 
 interface ProjectLookupResult {
     id: number;
@@ -41,6 +43,18 @@ export async function findSharedProjectNames(
         select: { name: true },
     });
     return projects.map((project) => project.name);
+}
+
+/** Current state of one accessible project for the user edit form. */
+export async function getEditableProject(
+    projectId: number,
+    userId: number,
+): Promise<ProjectMutationResult | null> {
+    const project = await prisma.project.findFirst({
+        where: buildProjectAccessWhere(projectId, userId),
+        select: PROJECT_MUTATION_SELECT,
+    });
+    return project ? toProjectMutationResult(project) : null;
 }
 
 export async function findProjectByIdAndUser(

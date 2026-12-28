@@ -9,6 +9,7 @@ import {
     DialogTitle,
     DialogDescription,
 } from "@/components/ui/dialog";
+import { ProjectConflictNotice } from "@/components/ProjectConflictNotice";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -31,6 +32,9 @@ export const EditProjectModal: React.FC = () => {
         setEditProjectDescription,
         onConfirmUpdateProject,
         isUpdatingProject,
+        editConflict,
+        isReloadingProject,
+        reloadProjectToEdit,
     } = useUserDashboardContext();
 
     const handleClose = (): void => {
@@ -72,6 +76,26 @@ export const EditProjectModal: React.FC = () => {
                     </DialogDescription>
                 </DialogHeader>
                 <div className="space-y-5 py-4">
+                    {editConflict && (
+                        <ProjectConflictNotice
+                            latestValues={
+                                editConflict.latest && [
+                                    {
+                                        label: "ชื่อโครงการ",
+                                        value: editConflict.latest.name,
+                                    },
+                                    {
+                                        label: "คำอธิบาย",
+                                        value:
+                                            editConflict.latest.description ??
+                                            "",
+                                    },
+                                ]
+                            }
+                            isReloading={isReloadingProject}
+                            onReload={() => void reloadProjectToEdit()}
+                        />
+                    )}
                     <div>
                         <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-2">
                             ชื่อโครงการ
@@ -122,6 +146,7 @@ export const EditProjectModal: React.FC = () => {
                         disabled={
                             !editProjectName.trim() ||
                             !hasChanges ||
+                            editConflict?.latest === null ||
                             isUpdatingProject
                         }
                         className="rounded-xl bg-blue-600 hover:bg-blue-700 text-white shadow-lg shadow-blue-500/20 h-11 px-6 font-semibold"

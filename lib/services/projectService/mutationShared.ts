@@ -1,6 +1,6 @@
 import { FILE_DELETION_STATUS } from "@/lib/shared/constants";
 import { prisma } from "@/lib/server/db";
-import type { AdminProject } from "@/type/models";
+import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
 import { Prisma } from "@prisma/client";
 import type { ProjectMutationResult } from "./types";
 
@@ -12,6 +12,7 @@ export const PROJECT_MUTATION_SELECT = {
     statusNote: true,
     allowCoOwners: true,
     programId: true,
+    version: true,
     created_at: true,
     updated_at: true,
     userId: true,
@@ -54,6 +55,7 @@ export function toProjectMutationResult(
         statusNote: project.statusNote,
         allowCoOwners: project.allowCoOwners,
         programId: project.programId,
+        version: project.version,
         created_at: project.created_at.toISOString(),
         updated_at: project.updated_at?.toISOString() ?? null,
         userId: project.userId,
@@ -61,35 +63,15 @@ export function toProjectMutationResult(
     };
 }
 
-export function toAdminProject(project: {
-    id: number;
-    name: string;
-    description: string | null;
-    status: string;
-    statusNote: string | null;
-    programId: number | null;
-    program?: { name: string } | null;
-    created_at: Date;
-    updated_at: Date | null;
-    userId: number;
-    user?: { name: string | null; email: string } | null;
-    _count: { files: number };
-}): Partial<AdminProject> {
-    return {
-        id: project.id.toString(),
-        name: project.name,
-        description: project.description || undefined,
-        status: project.status,
-        statusNote: project.statusNote || undefined,
-        programId: project.programId?.toString(),
-        programName: project.program?.name,
-        created_at: project.created_at.toISOString(),
-        updated_at: project.updated_at?.toISOString() || new Date().toISOString(),
-        userId: project.userId.toString(),
-        userName: project.user?.name || "Unknown User",
-        userEmail: project.user?.email || "Unknown Email",
-        _count: project._count,
-    };
+/** Runs after commit, so a cache failure must never look like a failed save. */
+export async function invalidateProjectDashboards(
+    userIds: readonly number[],
+): Promise<void> {
+    try {
+        await invalidateDashboardStats(userIds);
+    } catch (error) {
+        console.error("Failed to invalidate project dashboard stats:", error);
+    }
 }
 
 export async function findProjectForCreate(

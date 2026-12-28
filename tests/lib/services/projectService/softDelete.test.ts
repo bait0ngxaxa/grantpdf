@@ -10,8 +10,9 @@ import { prisma } from "@/lib/server/db";
 import { deleteProjectWithAudit } from "@/lib/services/projectService/mutations";
 
 interface MockTransactionClient {
+    $queryRaw: ReturnType<typeof vi.fn>;
     project: {
-        findFirst: ReturnType<typeof vi.fn>;
+        findUnique: ReturnType<typeof vi.fn>;
         update: ReturnType<typeof vi.fn>;
         updateMany: ReturnType<typeof vi.fn>;
         delete: ReturnType<typeof vi.fn>;
@@ -23,8 +24,12 @@ interface MockTransactionClient {
 
 function createTransactionClient(): MockTransactionClient {
     return {
+        $queryRaw: vi
+            .fn()
+            .mockResolvedValueOnce([{ status: "active", deletedAt: null }])
+            .mockResolvedValue([{ id: 10 }]),
         project: {
-            findFirst: vi.fn(),
+            findUnique: vi.fn(),
             update: vi.fn(),
             updateMany: vi.fn(),
             delete: vi.fn(),
@@ -34,6 +39,13 @@ function createTransactionClient(): MockTransactionClient {
         },
     };
 }
+
+const lockState = {
+    version: 3,
+    deletedAt: null,
+    allowCoOwners: true,
+    coOwners: [{ id: 1, coOwnerUserId: 7 }],
+};
 
 const mockedTransaction = vi.mocked(prisma.$transaction);
 
@@ -46,7 +58,8 @@ describe("deleteProjectWithAudit", () => {
         mockedTransaction.mockImplementation(async (callback) =>
             callback(tx as never),
         );
-        tx.project.findFirst.mockResolvedValue({
+        tx.project.findUnique.mockResolvedValue({
+            ...lockState,
             id: 10,
             name: "โครงการอ้างอิง",
             description: "ใช้เก็บเอกสารอ้างอิง",
@@ -58,18 +71,18 @@ describe("deleteProjectWithAudit", () => {
     });
 
     it("archives the project instead of deleting it so reports and files stay linked", async () => {
-        await deleteProjectWithAudit(10, 7, {
+        await deleteProjectWithAudit(10, 7, 3, {
             actorUserId: "7",
             actorEmail: "owner@example.com",
         });
 
         expect(tx.project.delete).not.toHaveBeenCalled();
         expect(tx.project.updateMany).toHaveBeenCalledWith({
-            where: { id: 10, userId: 7, deletedAt: null },
+            where: { id: 10, userId: 7, deletedAt: null, version: 3 },
             data: {
                 name: "โครงการอ้างอิง__deleted_10",
                 deletedAt: expect.any(Date),
-                updated_at: expect.any(Date),
+                version: { increment: 1 },
             },
         });
         expect(tx.auditLog.create).toHaveBeenCalledWith(
@@ -83,43 +96,44 @@ describe("deleteProjectWithAudit", () => {
     });
 
     it("releases the original name so the owner can create a new project with it", async () => {
-        await deleteProjectWithAudit(10, 7, { actorUserId: "7" });
+        await deleteProjectWithAudit(10, 7, 3, { actorUserId: "7" });
 
         expect(tx.project.updateMany).toHaveBeenCalledWith({
-            where: { id: 10, userId: 7, deletedAt: null },
+            where: { id: 10, userId: 7, deletedAt: null, version: 3 },
             data: {
                 name: "โครงการอ้างอิง__deleted_10",
                 deletedAt: expect.any(Date),
-                updated_at: expect.any(Date),
+                version: { increment: 1 },
             },
         });
     });
 
     it("keeps an archived name within the database limit", async () => {
-        tx.project.findFirst.mockResolvedValue({
+        tx.project.findUnique.mockResolvedValue({
+            ...lockState,
             id: 10,
             name: "ก".repeat(255),
             description: "ใช้เก็บเอกสารอ้างอิง",
             userId: 7,
         });
 
-        await deleteProjectWithAudit(10, 7, { actorUserId: "7" });
+        await deleteProjectWithAudit(10, 7, 3, { actorUserId: "7" });
 
         expect(tx.project.updateMany).toHaveBeenCalledWith({
-            where: { id: 10, userId: 7, deletedAt: null },
+            where: { id: 10, userId: 7, deletedAt: null, version: 3 },
             data: {
                 name: `${"ก".repeat(243)}__deleted_10`,
                 deletedAt: expect.any(Date),
-                updated_at: expect.any(Date),
+                version: { increment: 1 },
             },
         });
     });
 
     it("throws PROJECT_NOT_FOUND when the active project is missing", async () => {
-        tx.project.findFirst.mockResolvedValue(null);
+        tx.project.findUnique.mockResolvedValue(null);
 
         await expect(
-            deleteProjectWithAudit(10, 7, { actorUserId: "7" }),
+            deleteProjectWithAudit(10, 7, 3, { actorUserId: "7" }),
         ).rejects.toThrow("PROJECT_NOT_FOUND");
 
         expect(tx.project.updateMany).not.toHaveBeenCalled();
@@ -130,14 +144,15 @@ describe("deleteProjectWithAudit", () => {
         tx.project.updateMany.mockResolvedValueOnce({ count: 0 });
 
         await expect(
-            deleteProjectWithAudit(10, 7, { actorUserId: "7" }),
-        ).rejects.toThrow("PROJECT_NOT_FOUND");
+            deleteProjectWithAudit(10, 7, 3, { actorUserId: "7" }),
+        ).rejects.toMatchObject({ code: "PROJECT_VERSION_CONFLICT" });
 
         expect(tx.auditLog.create).not.toHaveBeenCalled();
     });
 
     it("rejects co-owner project deletion while keeping other project access intact", async () => {
-        tx.project.findFirst.mockResolvedValue({
+        tx.project.findUnique.mockResolvedValue({
+            ...lockState,
             id: 10,
             name: "โครงการอ้างอิง",
             description: "ใช้เก็บเอกสารอ้างอิง",
@@ -145,39 +160,17 @@ describe("deleteProjectWithAudit", () => {
         });
 
         await expect(
-            deleteProjectWithAudit(10, 7, { actorUserId: "7" }),
+            deleteProjectWithAudit(10, 7, 3, { actorUserId: "7" }),
         ).rejects.toThrow("PROJECT_DELETE_FORBIDDEN");
 
-        expect(tx.project.findFirst).toHaveBeenCalledWith({
-            where: {
-                id: 10,
-                deletedAt: null,
-                OR: [
-                    { userId: 7 },
-                    {
-                        allowCoOwners: true,
-                        coOwners: {
-                            some: {
-                                coOwnerUserId: 7,
-                                coOwnerUser: {
-                                    status: "active",
-                                    deletedAt: null,
-                                },
-                            },
-                        },
-                    },
-                ],
-            },
-            select: {
-                id: true,
-                name: true,
-                description: true,
-                userId: true,
-                coOwners: {
-                    select: { coOwnerUserId: true },
-                },
-            },
-        });
+        expect(tx.project.updateMany).not.toHaveBeenCalled();
+        expect(tx.auditLog.create).not.toHaveBeenCalled();
+    });
+
+    it("does not archive a project that changed after the page was loaded", async () => {
+        await expect(
+            deleteProjectWithAudit(10, 7, 2, { actorUserId: "7" }),
+        ).rejects.toMatchObject({ status: 409, code: "PROJECT_VERSION_CONFLICT" });
         expect(tx.project.updateMany).not.toHaveBeenCalled();
         expect(tx.auditLog.create).not.toHaveBeenCalled();
     });

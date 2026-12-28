@@ -6,7 +6,11 @@ import React, {
     useMemo,
     type ReactNode,
 } from "react";
-import { useDashboardActions } from "../hooks/useDashboardActions";
+import {
+    useDashboardActions,
+    type ProjectEditConflict,
+    type ProjectToDelete,
+} from "../hooks/useDashboardActions";
 import type { UserProjectStats } from "../hooks/useUserData";
 import type { Project } from "@/type";
 import type { LatestProject } from "@/type/models";
@@ -69,7 +73,7 @@ interface UserDashboardContextType {
 
     // Form States
     fileToDelete: string | null;
-    projectToDelete: string | null;
+    projectToDelete: ProjectToDelete | null;
     projectToEdit: Project | null;
     setProjectToEdit: React.Dispatch<React.SetStateAction<Project | null>>;
     editProjectName: string;
@@ -88,7 +92,10 @@ interface UserDashboardContextType {
     isUpdatingProject: boolean;
     isDeleting: boolean;
     handleDeleteFile: (fileId: string) => void;
-    handleDeleteProject: (projectId: string) => void;
+    editConflict: ProjectEditConflict | null;
+    isReloadingProject: boolean;
+    reloadProjectToEdit: () => Promise<void>;
+    handleDeleteProject: (project: ProjectToDelete) => void;
     handleEditProject: (project: Project) => void;
     cancelDelete: () => void;
     onConfirmDeleteFile: () => Promise<void>;

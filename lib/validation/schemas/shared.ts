@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_DATABASE_INT } from "@/lib/shared/constants";
 import {
     PROJECT_NAME_MAX_LENGTH,
     DOCUMENT_FILE_NAME_MAX_LENGTH,
@@ -36,6 +37,31 @@ export function requiredBoundedString(label: string, maxLength: number) {
 }
 
 export { normalizePhoneNumber };
+
+/**
+ * Database id sent as a JSON number or a plain digit string. Booleans, null,
+ * decimals and out-of-range values are rejected instead of being coerced.
+ */
+export function databaseIdSchema(message: string) {
+    return z
+        .union(
+            [
+                z.number(),
+                z
+                    .string()
+                    .regex(/^[1-9]\d{0,9}$/)
+                    .transform(Number),
+            ],
+            { message },
+        )
+        .pipe(
+            z
+                .number({ message })
+                .int({ message })
+                .positive({ message })
+                .max(MAX_DATABASE_INT, { message }),
+        );
+}
 
 // เบอร์โทรศัพท์ 10 หลัก ตัวเลขเท่านั้น
 export const phoneSchema = z

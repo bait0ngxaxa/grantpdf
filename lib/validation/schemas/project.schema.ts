@@ -6,7 +6,13 @@ import {
     PROJECT_STATUS_NOTE_MAX_LENGTH,
     PROGRAM_NAME_MAX_LENGTH,
     PROGRAM_DESCRIPTION_MAX_LENGTH,
+    PROJECT_CO_OWNER_MAX_COUNT,
 } from "../constants";
+import {
+    MAX_DATABASE_INT,
+    PROJECT_VERSION_REQUIRED_MESSAGE,
+} from "@/lib/shared/constants";
+import { databaseIdSchema } from "./shared";
 
 const projectStatusValues = [
     PROJECT_STATUS.IN_PROGRESS,
@@ -35,61 +41,93 @@ export const createProjectSchema = z.object({
         .or(z.literal("")),
 });
 
-export const updateProjectStatusSchema = z.object({
-    projectId: z.coerce
-        .number({ message: "รหัสโครงการไม่ถูกต้อง" })
-        .int({ message: "รหัสโครงการไม่ถูกต้อง" })
-        .positive({ message: "รหัสโครงการไม่ถูกต้อง" }),
-    status: z.enum(projectStatusValues, {
-        message: "สถานะโครงการไม่ถูกต้อง",
-    }),
-    statusNote: z
-        .string()
-        .trim()
-        .max(PROJECT_STATUS_NOTE_MAX_LENGTH, {
-            message: "หมายเหตุสถานะยาวเกินไป",
-        })
-        .optional()
-        .or(z.literal("")),
-});
+/** The version the client loaded. Never defaulted on behalf of an old page. */
+export const projectVersionSchema = z
+    .number({ message: PROJECT_VERSION_REQUIRED_MESSAGE })
+    .int({ message: PROJECT_VERSION_REQUIRED_MESSAGE })
+    .positive({ message: PROJECT_VERSION_REQUIRED_MESSAGE })
+    .max(MAX_DATABASE_INT, { message: PROJECT_VERSION_REQUIRED_MESSAGE });
 
-export const updateAdminProjectSchema = updateProjectStatusSchema.extend({
-    programId: z
-        .union([
-            z.coerce
-                .number({ message: "รหัสโครงการหลักไม่ถูกต้อง" })
-                .int({ message: "รหัสโครงการหลักไม่ถูกต้อง" })
-                .positive({ message: "รหัสโครงการหลักไม่ถูกต้อง" }),
-            z.null(),
-        ])
-        .optional(),
-});
+/** Same token carried by a DELETE query string. */
+export const projectVersionQuerySchema = z
+    .string({ message: PROJECT_VERSION_REQUIRED_MESSAGE })
+    .regex(/^[1-9]\d{0,9}$/, { message: PROJECT_VERSION_REQUIRED_MESSAGE })
+    .transform(Number)
+    .pipe(projectVersionSchema);
 
-export const updateProjectCoOwnersSchema = z
-    .object({
-        projectId: z.coerce
-            .number({ message: "รหัสโครงการไม่ถูกต้อง" })
-            .int({ message: "รหัสโครงการไม่ถูกต้อง" })
-            .positive({ message: "รหัสโครงการไม่ถูกต้อง" }),
-        allowCoOwners: z.boolean({ message: "สถานะเจ้าของร่วมไม่ถูกต้อง" }),
-        coOwnerUserIds: z
-            .array(
-                z.coerce
-                    .number({ message: "รหัสผู้ใช้ไม่ถูกต้อง" })
-                    .int({ message: "รหัสผู้ใช้ไม่ถูกต้อง" })
-                    .positive({ message: "รหัสผู้ใช้ไม่ถูกต้อง" }),
-            )
-            .max(20, { message: "เลือกเจ้าของร่วมได้สูงสุด 20 คน" }),
+const projectIdSchema = databaseIdSchema("รหัสโครงการไม่ถูกต้อง");
+const allowCoOwnersSchema = z.boolean({
+    message: "สถานะเจ้าของร่วมไม่ถูกต้อง",
+});
+const coOwnerUserIdsSchema = z
+    .array(databaseIdSchema("รหัสผู้ใช้ไม่ถูกต้อง"), {
+        message: "รายชื่อเจ้าของร่วมไม่ถูกต้อง",
+    })
+    .max(PROJECT_CO_OWNER_MAX_COUNT, {
+        message: `เลือกเจ้าของร่วมได้สูงสุด ${PROJECT_CO_OWNER_MAX_COUNT} คน`,
+    });
+
+function checkCoOwnerSelection(
+    data: { allowCoOwners?: boolean; coOwnerUserIds?: number[] },
+    context: z.RefinementCtx,
+): void {
+    if (data.allowCoOwners === undefined || data.coOwnerUserIds === undefined) {
+        return;
+    }
+    if (data.allowCoOwners === data.coOwnerUserIds.length > 0) return;
+
+    context.addIssue({
+        code: "custom",
+        path: ["coOwnerUserIds"],
+        message: data.allowCoOwners
+            ? "กรุณาเลือกเจ้าของร่วมอย่างน้อย 1 คน"
+            : "ไม่สามารถระบุรายชื่อเจ้าของร่วมเมื่อปิดใช้งานเจ้าของร่วม",
+    });
+}
+
+/**
+ * One admin save. An omitted field keeps its current value. Null clears the
+ * program and an empty string clears the status note.
+ */
+export const updateAdminProjectSchema = z
+    .strictObject({
+        projectId: projectIdSchema,
+        expectedVersion: projectVersionSchema,
+        status: z
+            .enum(projectStatusValues, { message: "สถานะโครงการไม่ถูกต้อง" })
+            .optional(),
+        statusNote: z
+            .string({ message: "หมายเหตุสถานะไม่ถูกต้อง" })
+            .trim()
+            .max(PROJECT_STATUS_NOTE_MAX_LENGTH, {
+                message: "หมายเหตุสถานะยาวเกินไป",
+            })
+            .optional(),
+        programId: databaseIdSchema("รหัสโครงการหลักไม่ถูกต้อง")
+            .nullable()
+            .optional(),
+        allowCoOwners: allowCoOwnersSchema.optional(),
+        coOwnerUserIds: coOwnerUserIdsSchema.optional(),
     })
     .superRefine((data, context) => {
-        if (data.allowCoOwners && data.coOwnerUserIds.length === 0) {
+        const { projectId: _id, expectedVersion: _version, ...changes } = data;
+        if (Object.values(changes).every((value) => value === undefined)) {
             context.addIssue({
                 code: "custom",
-                path: ["coOwnerUserIds"],
-                message: "กรุณาเลือกเจ้าของร่วมอย่างน้อย 1 คน",
+                message: "ไม่พบข้อมูลที่ต้องการเปลี่ยนแปลง",
             });
         }
+        checkCoOwnerSelection(data, context);
     });
+
+export const updateProjectCoOwnersSchema = z
+    .strictObject({
+        projectId: projectIdSchema,
+        expectedVersion: projectVersionSchema,
+        allowCoOwners: allowCoOwnersSchema,
+        coOwnerUserIds: coOwnerUserIdsSchema,
+    })
+    .superRefine(checkCoOwnerSelection);
 
 export const updateAdminUserSchema = z.object({
     name: z
@@ -103,6 +141,7 @@ export const updateAdminUserSchema = z.object({
 });
 
 export const updateProjectSchema = z.object({
+    expectedVersion: projectVersionSchema,
     name: z
         .string("กรุณาระบุชื่อโครงการ")
         .trim()
@@ -119,7 +158,6 @@ export const updateProjectSchema = z.object({
 });
 
 export type CreateProjectInput = z.infer<typeof createProjectSchema>;
-export type UpdateProjectStatusInput = z.infer<typeof updateProjectStatusSchema>;
 export type UpdateAdminProjectInput = z.infer<typeof updateAdminProjectSchema>;
 export type UpdateProjectCoOwnersInput = z.infer<typeof updateProjectCoOwnersSchema>;
 export type UpdateAdminUserInput = z.infer<typeof updateAdminUserSchema>;

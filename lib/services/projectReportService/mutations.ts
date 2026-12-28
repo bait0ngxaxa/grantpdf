@@ -1,14 +1,26 @@
 import { lockFileAccess, persistStorage } from "@/lib/services/filePersistence";
-import { REPORT_STATUS, STORAGE_QUOTA } from "@/lib/shared/constants";
+import {
+    isReportReviewStatus,
+    REPORT_STATUS,
+    STORAGE_QUOTA,
+    type ReportReviewStatus,
+} from "@/lib/shared/constants";
 import { prisma } from "@/lib/server/db";
-import { publicApiError } from "@/lib/shared/http/apiError";
+import { publicApiError, type PublicApiError } from "@/lib/shared/http/apiError";
 import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
 import {
     notifyProjectReportReviewed,
     notifyProjectReportSubmitted,
 } from "@/lib/services/notificationEventService";
 import type { Prisma } from "@prisma/client";
-import { createReportStatusAudit } from "./audit";
+import {
+    findProjectUserIds,
+    getProjectAudience,
+    lockProject,
+    lockProjectUsers,
+    ProjectMembersChanged,
+} from "@/lib/services/projectService/projectLocks";
+import { createReportStatusAudit, type ReportReviewState } from "./audit";
 import { ADMIN_REPORT_SELECT, REPORT_FILE_SELECT } from "./selects";
 import {
     sanitizeAdminProjectReport,
@@ -23,37 +35,8 @@ import type {
     ReportAuditContext,
 } from "./types";
 
-async function updatePendingProjectReport(
-    tx: Prisma.TransactionClient,
-    params: {
-        reportId: number;
-        status: string;
-        adminNote?: string;
-        reviewedBy: number;
-    },
-): Promise<unknown> {
-    const updateResult = await tx.projectReport.updateMany({
-        where: {
-            id: params.reportId,
-            status: REPORT_STATUS.PENDING_REVIEW,
-        },
-        data: {
-            status: params.status,
-            adminNote: params.adminNote,
-            reviewedBy: params.reviewedBy,
-            reviewedAt: new Date(),
-        },
-    });
-
-    if (updateResult.count !== 1) {
-        throw new Error("PROJECT_REPORT_ALREADY_REVIEWED");
-    }
-
-    return tx.projectReport.findUniqueOrThrow({
-        where: { id: params.reportId },
-        select: ADMIN_REPORT_SELECT,
-    });
-}
+/** Restarts allowed when a member joins between the lock hint and the lock. */
+const REVIEW_LOCK_ATTEMPTS = 3;
 
 export async function createProjectReportWithFile({
     userId,
@@ -139,68 +122,112 @@ export async function createProjectReportWithFile({
     return report;
 }
 
-export async function updateProjectReportStatus({
-    reportId,
-    status,
-    adminNote,
-    reviewedBy,
-}: {
+interface ReviewProjectReportParams {
     reportId: number;
-    status: string;
-    adminNote?: string;
-    reviewedBy: number;
-}): Promise<AdminProjectReport> {
-    const report = await prisma.$transaction(async (tx) => {
-        return updatePendingProjectReport(tx, {
-            reportId,
-            status,
-            adminNote,
-            reviewedBy,
-        });
-    });
-
-    return sanitizeAdminProjectReport(report as unknown as RawProjectReport);
-}
-
-export async function updateProjectReportStatusWithAudit({
-    reportId,
-    status,
-    adminNote,
-    reviewedBy,
-    audit,
-}: {
-    reportId: number;
-    status: string;
+    status: ReportReviewStatus;
     adminNote?: string;
     reviewedBy: number;
     audit: ReportAuditContext;
-}): Promise<AdminProjectReport> {
-    const report = await prisma.$transaction(async (tx) => {
-        const updated = await updatePendingProjectReport(tx, {
-            reportId,
-            status,
-            adminNote,
-            reviewedBy,
-        });
-        const rawReport = updated as RawProjectReport;
+}
 
-        await createReportStatusAudit(tx, rawReport, audit);
-        await notifyProjectReportReviewed(tx, {
-            reportId: rawReport.id,
-            projectId: rawReport.projectId,
-            projectName: rawReport.project?.name ?? "ไม่พบชื่อโครงการ",
-            reportType: rawReport.reportType,
-            status: rawReport.status,
-            ownerUserId: rawReport.userId,
-            coOwnerUserIds:
-                rawReport.project?.coOwners?.map(
-                    (coOwner) => coOwner.coOwnerUserId,
-                ) ?? [],
-            actorUserId: reviewedBy,
-        });
+interface ReviewedReport {
+    report: AdminProjectReport;
+    affectedUserIds: number[];
+}
 
-        return rawReport;
+async function reviewPendingReport(
+    tx: Prisma.TransactionClient,
+    { reportId, status, adminNote, reviewedBy, audit }: ReviewProjectReportParams,
+    projectId: number,
+    hintedUserIds: readonly number[],
+): Promise<ReviewedReport> {
+    const users = await lockProjectUsers(tx, [reviewedBy, ...hintedUserIds]);
+    const project = await lockProject(tx, projectId);
+    const [before] = await tx.$queryRaw<ReportReviewState[]>`
+        SELECT status, reviewedAt, reviewedBy FROM ProjectReport
+        WHERE id = ${reportId} AND projectId = ${projectId} FOR UPDATE`;
+    if (!project || !before) throw reportNotFound();
+    const recipientUserIds = getProjectAudience(project, users);
+
+    const reviewedAt = new Date();
+    const updateResult = await tx.projectReport.updateMany({
+        where: { id: reportId, status: REPORT_STATUS.PENDING_REVIEW },
+        data: { status, adminNote, reviewedBy, reviewedAt },
+    });
+    if (updateResult.count !== 1) {
+        throw new Error("PROJECT_REPORT_ALREADY_REVIEWED");
+    }
+
+    const report: RawProjectReport = await tx.projectReport.findUniqueOrThrow({
+        where: { id: reportId },
+        select: ADMIN_REPORT_SELECT,
+    });
+    await createReportStatusAudit(tx, report, before, audit);
+    await notifyProjectReportReviewed(tx, {
+        reportId,
+        projectId,
+        projectName: project.name,
+        reportType: report.reportType,
+        status,
+        recipientUserIds,
+        actorUserId: reviewedBy,
+        reviewedAt,
     });
 
-    return sanitizeAdminProjectReport(report);
+    return {
+        report: sanitizeAdminProjectReport(report),
+        affectedUserIds: [...recipientUserIds, report.userId],
+    };
+}
+
+function reportNotFound(): PublicApiError {
+    return publicApiError(404, "ไม่พบรายงาน");
+}
+
+/**
+ * Moves one pending report to its final status. Recipients are the people who
+ * can open the project at that moment, not the person who sent the report.
+ */
+export async function updateProjectReportStatusWithAudit(
+    params: ReviewProjectReportParams,
+): Promise<AdminProjectReport> {
+    // Exported to other services, so the type alone does not protect the rule.
+    if (!isReportReviewStatus(params.status)) {
+        throw publicApiError(
+            400,
+            "ผลตรวจต้องเป็นอนุมัติแล้วหรือต้องแก้ไขเท่านั้น",
+        );
+    }
+
+    const target = await prisma.projectReport.findUnique({
+        where: { id: params.reportId },
+        select: { projectId: true },
+    });
+    if (!target) throw reportNotFound();
+
+    for (let attempt = 1; attempt <= REVIEW_LOCK_ATTEMPTS; attempt += 1) {
+        const hintedUserIds = await findProjectUserIds(target.projectId);
+        if (!hintedUserIds) throw reportNotFound();
+        try {
+            const reviewed = await prisma.$transaction((tx) =>
+                reviewPendingReport(tx, params, target.projectId, hintedUserIds),
+            );
+            await invalidateDashboardStats(reviewed.affectedUserIds).catch(
+                (error: unknown) => {
+                    console.error(
+                        "Failed to invalidate report dashboard stats:",
+                        error,
+                    );
+                },
+            );
+            return reviewed.report;
+        } catch (error) {
+            // Thrown before any write, so this transaction surely rolled back.
+            if (!(error instanceof ProjectMembersChanged)) throw error;
+        }
+    }
+    throw publicApiError(
+        409,
+        "รายชื่อเจ้าของร่วมกำลังเปลี่ยนแปลง กรุณาลองตรวจรายงานอีกครั้ง",
+    );
 }

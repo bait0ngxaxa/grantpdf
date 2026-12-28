@@ -43,6 +43,7 @@ export function sanitizeProjects(projects: RawProject[]): AdminProject[] {
             programName: project.program?.name,
             status: project.status,
             statusNote: project.statusNote || undefined,
+            version: project.version,
             created_at: project.created_at.toISOString(),
             updated_at: project.updated_at.toISOString(),
             userId: project.userId.toString(),

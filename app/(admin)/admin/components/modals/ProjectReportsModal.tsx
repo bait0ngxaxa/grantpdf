@@ -9,7 +9,11 @@ import {
     DialogDescription,
     DialogTitle,
 } from "@/components/ui/dialog";
-import { API_ROUTES, PAGINATION } from "@/lib/shared/constants";
+import {
+    API_ROUTES,
+    PAGINATION,
+    type ReportReviewStatus,
+} from "@/lib/shared/constants";
 import { useSignedDownload } from "@/lib/hooks/useSignedDownload";
 import type { AdminProject, AdminProjectReport } from "@/type";
 import { FileText, RotateCcw, X } from "lucide-react";
@@ -146,8 +150,9 @@ export const ProjectReportsModal: React.FC<ProjectReportsModalProps> = ({
 
     const updateReport = async (
         reportId: string,
-        status: string,
+        status: ReportReviewStatus,
     ): Promise<void> => {
+        if (updatingReportId !== null) return;
         setUpdatingReportId(reportId);
         try {
             const response = await fetch(API_ROUTES.ADMIN_REPORTS, {
@@ -161,6 +166,8 @@ export const ProjectReportsModal: React.FC<ProjectReportsModalProps> = ({
             });
             const data: unknown = await response.json().catch(() => null);
             if (!response.ok) {
+                // Another admin may have finished this review already.
+                if (response.status === 409) void fetchReports();
                 throw new Error(
                     getErrorMessage(data, "ไม่สามารถอัปเดตรายงานได้"),
                 );
@@ -171,8 +178,10 @@ export const ProjectReportsModal: React.FC<ProjectReportsModalProps> = ({
                     report.id === reportId ? result.report : report,
                 ),
             );
-            await fetchProjects();
             toast.success(result.message ?? "อัปเดตผลตรวจรายงานสำเร็จ");
+            await fetchProjects().catch((error: unknown) => {
+                console.error("Failed to refresh projects:", error);
+            });
         } catch (error) {
             const message =
                 error instanceof Error

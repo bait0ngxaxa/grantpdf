@@ -1,14 +1,22 @@
 import { parseActorUserId, toPrismaJsonValue } from "@/lib/server/audit/auditUtils";
 import { prisma } from "@/lib/server/db";
-import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
+import { isPositiveIntId } from "@/lib/shared/http/id";
 import { PROJECT_NAME_MAX_LENGTH } from "@/lib/validation/constants";
-import { Prisma } from "@prisma/client";
-import { buildProjectAccessWhere } from "./projectAccess";
+import type { Prisma } from "@prisma/client";
 import {
     getProjectDashboardUserIds,
+    invalidateProjectDashboards,
+    isUniqueConstraintError,
     PROJECT_MUTATION_SELECT,
     toProjectMutationResult,
 } from "./mutationShared";
+import {
+    lockProject,
+    lockProjectUsers,
+    projectVersionConflict,
+    updateProjectVersion,
+    type LockedProject,
+} from "./projectLocks";
 import type { ProjectAuditContext, ProjectMutationResult } from "./types";
 
 function normalizeProjectText(
@@ -30,134 +38,132 @@ function getArchivedProjectName(name: string, projectId: number): string {
     return `${name.slice(0, PROJECT_NAME_MAX_LENGTH - suffix.length)}${suffix}`;
 }
 
+/**
+ * Locks the actor and the project, then repeats the access rule of
+ * buildProjectAccessWhere on current rows. Revoked access reads as not found
+ * and is checked before the version, so it never reveals project state.
+ */
+async function lockAccessibleProject(
+    tx: Prisma.TransactionClient,
+    projectId: number,
+    userId: number,
+): Promise<LockedProject> {
+    const users = await lockProjectUsers(tx, [userId]);
+    const project = await lockProject(tx, projectId);
+    if (!project || project.deletedAt !== null) {
+        throw new Error("PROJECT_NOT_FOUND");
+    }
+    const isActiveMember =
+        users.get(userId) === true &&
+        project.allowCoOwners &&
+        project.coOwners.some((coOwner) => coOwner.coOwnerUserId === userId);
+    if (project.userId !== userId && !isActiveMember) {
+        throw new Error("PROJECT_NOT_FOUND");
+    }
+    return project;
+}
+
+function assertExpectedVersion(
+    project: LockedProject,
+    expectedVersion: number,
+): void {
+    if (
+        !isPositiveIntId(expectedVersion) ||
+        project.version !== expectedVersion
+    ) {
+        throw projectVersionConflict();
+    }
+}
+
 export async function updateProjectWithAudit(
     projectId: number,
     userId: number,
+    expectedVersion: number,
     name: string,
     description: string | undefined,
     audit: ProjectAuditContext,
 ): Promise<ProjectMutationResult> {
     const normalized = normalizeProjectText(name, description);
 
-    let updatedProject: {
-        project: ProjectMutationResult;
-        affectedUserIds: number[];
-    };
-
+    let saved: { project: ProjectMutationResult; affectedUserIds: number[] };
     try {
-        updatedProject = await prisma.$transaction(async (tx) => {
-            const existing = await tx.project.findFirst({
-                where: buildProjectAccessWhere(projectId, userId),
-                select: {
-                    id: true,
-                    name: true,
-                    description: true,
-                    userId: true,
-                    coOwners: { select: { coOwnerUserId: true } },
-                },
-            });
+        saved = await prisma.$transaction(async (tx) => {
+            const existing = await lockAccessibleProject(tx, projectId, userId);
+            assertExpectedVersion(existing, expectedVersion);
 
-            if (!existing) {
-                throw new Error("PROJECT_NOT_FOUND");
-            }
-
-            const updateResult = await tx.project.updateMany({
-                where: buildProjectAccessWhere(projectId, userId),
-                data: {
-                    name: normalized.name,
-                    description: normalized.description,
-                },
-            });
-
-            if (updateResult.count !== 1) {
-                throw new Error("PROJECT_NOT_FOUND");
-            }
-
-            const updated = await tx.project.findFirst({
-                where: buildProjectAccessWhere(projectId, userId),
+            const changed =
+                normalized.name !== existing.name ||
+                normalized.description !== (existing.description || null);
+            const newVersion = changed
+                ? await updateProjectVersion(tx, existing, normalized)
+                : existing.version;
+            const updated = await tx.project.findUniqueOrThrow({
+                where: { id: projectId },
                 select: PROJECT_MUTATION_SELECT,
             });
-            if (!updated) {
-                throw new Error("PROJECT_NOT_FOUND");
-            }
 
-            await tx.auditLog.create({
-                data: {
-                    action: "PROJECT_UPDATE",
-                    outcome: "success",
-                    actorUserId: parseActorUserId(audit.actorUserId),
-                    actorEmail: audit.actorEmail ?? null,
-                    targetType: "project",
-                    targetId: updated.id.toString(),
-                    ip: audit.ip ?? null,
-                    userAgent: audit.userAgent ?? null,
-                    requestId: audit.requestId ?? null,
-                    details: toPrismaJsonValue({
-                        projectId: updated.id,
-                        previousName: existing.name,
-                        previousDescription: existing.description,
-                        nextName: updated.name,
-                        nextDescription: updated.description,
-                    }),
-                },
-            });
+            if (changed) {
+                await tx.auditLog.create({
+                    data: {
+                        action: "PROJECT_UPDATE",
+                        outcome: "success",
+                        actorUserId: parseActorUserId(audit.actorUserId),
+                        actorEmail: audit.actorEmail ?? null,
+                        targetType: "project",
+                        targetId: updated.id.toString(),
+                        ip: audit.ip ?? null,
+                        userAgent: audit.userAgent ?? null,
+                        requestId: audit.requestId ?? null,
+                        details: toPrismaJsonValue({
+                            projectId: updated.id,
+                            previousVersion: existing.version,
+                            newVersion,
+                            previousName: existing.name,
+                            previousDescription: existing.description,
+                            nextName: updated.name,
+                            nextDescription: updated.description,
+                        }),
+                    },
+                });
+            }
 
             return {
                 project: toProjectMutationResult(updated),
-                affectedUserIds: getProjectDashboardUserIds(existing),
+                affectedUserIds: changed
+                    ? getProjectDashboardUserIds(existing)
+                    : [],
             };
         });
     } catch (error) {
-        if (
-            error instanceof Prisma.PrismaClientKnownRequestError &&
-            error.code === "P2002"
-        ) {
+        if (isUniqueConstraintError(error)) {
             throw new Error("PROJECT_NAME_CONFLICT");
         }
         throw error;
     }
 
-    await invalidateDashboardStats(updatedProject.affectedUserIds);
-    return updatedProject.project;
+    if (saved.affectedUserIds.length > 0) {
+        await invalidateProjectDashboards(saved.affectedUserIds);
+    }
+    return saved.project;
 }
 
 export async function deleteProjectWithAudit(
     projectId: number,
     userId: number,
+    expectedVersion: number,
     audit: ProjectAuditContext,
 ): Promise<void> {
     const affectedUserIds = await prisma.$transaction(async (tx) => {
-        const existing = await tx.project.findFirst({
-            where: buildProjectAccessWhere(projectId, userId),
-            select: {
-                id: true,
-                name: true,
-                description: true,
-                userId: true,
-                coOwners: { select: { coOwnerUserId: true } },
-            },
-        });
-
-        if (!existing) {
-            throw new Error("PROJECT_NOT_FOUND");
-        }
-
+        const existing = await lockAccessibleProject(tx, projectId, userId);
         if (existing.userId !== userId) {
             throw new Error("PROJECT_DELETE_FORBIDDEN");
         }
+        assertExpectedVersion(existing, expectedVersion);
 
-        const archivedAt = new Date();
-        const archiveResult = await tx.project.updateMany({
-            where: { id: projectId, userId, deletedAt: null },
-            data: {
-                name: getArchivedProjectName(existing.name, existing.id),
-                deletedAt: archivedAt,
-                updated_at: archivedAt,
-            },
+        const newVersion = await updateProjectVersion(tx, existing, {
+            name: getArchivedProjectName(existing.name, existing.id),
+            deletedAt: new Date(),
         });
-        if (archiveResult.count !== 1) {
-            throw new Error("PROJECT_NOT_FOUND");
-        }
 
         await tx.auditLog.create({
             data: {
@@ -174,6 +180,8 @@ export async function deleteProjectWithAudit(
                     projectId: existing.id,
                     projectName: existing.name,
                     description: existing.description,
+                    previousVersion: existing.version,
+                    newVersion,
                 }),
             },
         });
@@ -181,5 +189,5 @@ export async function deleteProjectWithAudit(
         return getProjectDashboardUserIds(existing);
     });
 
-    await invalidateDashboardStats(affectedUserIds);
+    await invalidateProjectDashboards(affectedUserIds);
 }

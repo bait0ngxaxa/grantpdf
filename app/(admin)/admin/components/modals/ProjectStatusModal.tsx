@@ -1,4 +1,5 @@
 import React from "react";
+import { ProjectConflictNotice } from "@/components/ProjectConflictNotice";
 import { Button } from "@/components/ui";
 import {
   Dialog,
@@ -47,6 +48,11 @@ interface ProjectStatusModalProps {
   setAllowCoOwners: (allowCoOwners: boolean) => void;
   selectedCoOwnerUserIds: string[];
   setSelectedCoOwnerUserIds: (coOwnerUserIds: string[]) => void;
+  hasProjectChanges: boolean;
+  coOwnerSelectionError: string | null;
+  conflict: { latest: AdminProject | null } | null;
+  isReloadingProject: boolean;
+  reloadLatestProject: () => Promise<void>;
   isUpdatingStatus: boolean;
   closeStatusModal: () => void;
   handleUpdateProjectStatus: () => void;
@@ -72,6 +78,11 @@ export const ProjectStatusModal: React.FC<ProjectStatusModalProps> = ({
   setAllowCoOwners,
   selectedCoOwnerUserIds,
   setSelectedCoOwnerUserIds,
+  hasProjectChanges,
+  coOwnerSelectionError,
+  conflict,
+  isReloadingProject,
+  reloadLatestProject,
   isUpdatingStatus,
   closeStatusModal,
   handleUpdateProjectStatus,
@@ -156,22 +167,21 @@ export const ProjectStatusModal: React.FC<ProjectStatusModalProps> = ({
   }, [selectedProjectForStatus]);
   const renderedProject = selectedProjectForStatus ?? displayedProject;
 
-  const hasCoOwnerChanges =
-    allowCoOwners !== selectedProjectForStatus?.allowCoOwners ||
-    selectedCoOwnerUserIds.join(",") !==
-      (selectedProjectForStatus?.coOwners || [])
-        .map((coOwner) => coOwner.id)
-        .join(",");
-
-  const hasProjectChanges =
-    newStatus !== selectedProjectForStatus?.status ||
-    statusNote !== (selectedProjectForStatus?.statusNote || "") ||
-    selectedProgramId !== (selectedProjectForStatus?.programId || "") ||
-    hasCoOwnerChanges;
-  const coOwnerSelectionError =
-    allowCoOwners && selectedCoOwnerUserIds.length === 0
-      ? "กรุณาเลือกเจ้าของร่วมอย่างน้อย 1 คน"
-      : null;
+  const latestValues = conflict?.latest
+    ? [
+        { label: "สถานะ", value: conflict.latest.status },
+        { label: "หมายเหตุ", value: conflict.latest.statusNote ?? "" },
+        { label: "โครงการหลัก", value: conflict.latest.programName ?? "" },
+        {
+          label: "เจ้าของร่วม",
+          value: conflict.latest.allowCoOwners
+            ? (conflict.latest.coOwners ?? [])
+                .map((coOwner) => coOwner.name)
+                .join(", ")
+            : "",
+        },
+      ]
+    : null;
 
   return (
     <Dialog
@@ -209,6 +219,14 @@ export const ProjectStatusModal: React.FC<ProjectStatusModalProps> = ({
                 </button>
               </DialogClose>
             </div>
+
+            {conflict && (
+              <ProjectConflictNotice
+                latestValues={latestValues}
+                isReloading={isReloadingProject}
+                onReload={() => void reloadLatestProject()}
+              />
+            )}
 
             <div className="mb-8 grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)] lg:items-start">
               <div className="min-w-0 rounded-2xl bg-slate-50 p-4 lg:col-start-1 lg:row-start-1 dark:bg-slate-700/50">
@@ -493,6 +511,7 @@ export const ProjectStatusModal: React.FC<ProjectStatusModalProps> = ({
                   !!programsError ||
                   !!coOwnerUsersError ||
                   !!coOwnerSelectionError ||
+                  conflict?.latest === null ||
                   !hasProjectChanges
                 }
                 className={cn(

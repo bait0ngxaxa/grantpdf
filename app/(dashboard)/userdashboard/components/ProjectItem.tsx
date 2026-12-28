@@ -43,7 +43,7 @@ export const ProjectItem: React.FC<ProjectItemProps> = ({
     useUserDashboardContext();
 
   const onEditProject = () => handleEditProject(project);
-  const onDeleteProject = () => handleDeleteProject(project.id);
+  const onDeleteProject = () => handleDeleteProject(project);
   const onViewProjectFiles = () => openProjectFilesModal(project);
   const statusClassName = getStatusColor(
     project.status || PROJECT_STATUS.IN_PROGRESS,

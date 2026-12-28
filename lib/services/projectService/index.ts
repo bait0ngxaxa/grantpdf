@@ -4,7 +4,8 @@ export type {
     RawFile,
     RawAttachment,
     PaginatedProjectsResult,
-    UpdateProjectStatusParams,
+    AdminProjectMutationResult,
+    UpdateAdminProjectParams,
 } from "./types";
 
 // Constants
@@ -41,18 +42,18 @@ export {
     getUserProjectStats,
     getProjectsByUserIdPaginated,
     findProjectByIdAndUser,
+    getEditableProject,
+    getAdminProjectById,
     getUserFilesPaginated,
     getAllFilesPaginated,
 } from "./queries";
 
 // Mutations
 export {
-    updateProjectStatus,
-    updateProjectStatusWithAudit,
+    updateAdminProjectWithAudit,
     createProjectWithAudit,
     updateProjectWithAudit,
     deleteProjectWithAudit,
-    updateProjectCoOwners,
 } from "./mutations";
 
 // Document generation

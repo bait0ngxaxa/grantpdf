@@ -1,5 +1,6 @@
 export {
     findProjectByIdAndUser,
+    getEditableProject,
 } from "./userProjectLookups";
 export { getProjectsByUserIdPaginated } from "./userProjectListQuery";
 export { getUserProjectStats } from "./userProjectStats";

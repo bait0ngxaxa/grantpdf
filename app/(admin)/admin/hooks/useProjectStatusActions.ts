@@ -1,22 +1,28 @@
 import { API_ROUTES } from "@/lib/shared/constants";
 import { useAdminDashboardContext } from "../contexts";
-import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type {
     AdminProject,
     ProgramSummary,
     ProjectCoOwnerSummary,
 } from "@/type/models";
+import {
+    getAdminProjectChanges,
+    rebaseAdminProjectDraft,
+    toAdminProjectDraft,
+    type AdminProjectDraft,
+} from "@/lib/domain/projects/adminProjectDraft";
+import {
+    ApiRequestError,
+    isProjectVersionConflict,
+    readApiRequestError,
+} from "@/lib/shared/http/apiRequestError";
 import { toast } from "sonner";
 
 type CoOwnerUserOption = ProjectCoOwnerSummary;
 
-function areSameStringSets(left: string[], right: string[]): boolean {
-    if (left.length !== right.length) {
-        return false;
-    }
-
-    const rightValues = new Set(right);
-    return left.every((value) => rightValues.has(value));
+interface SaveProjectResponse {
+    message?: string;
 }
 
 export const useProjectStatusActions = (): {
@@ -31,7 +37,13 @@ export const useProjectStatusActions = (): {
     setAllowCoOwners: Dispatch<SetStateAction<boolean>>;
     selectedCoOwnerUserIds: string[];
     setSelectedCoOwnerUserIds: Dispatch<SetStateAction<string[]>>;
-    openStatusModal: (project: AdminProject) => void;
+    /** True when Save would send at least one changed field. */
+    hasProjectChanges: boolean;
+    coOwnerSelectionError: string | null;
+    /** Set after a stale save. Null values until the latest project is loaded. */
+    conflict: { latest: AdminProject | null } | null;
+    isReloadingProject: boolean;
+    reloadLatestProject: () => Promise<void>;
     closeStatusModal: () => void;
     handleUpdateProjectStatus: () => Promise<void>;
 } => {
@@ -64,19 +76,12 @@ export const useProjectStatusActions = (): {
     const [selectedCoOwnerUserIds, setSelectedCoOwnerUserIds] = useState<
         string[]
     >([]);
-
-    const getErrorMessage = (data: unknown, fallback: string): string => {
-        if (
-            typeof data === "object" &&
-            data !== null &&
-            "error" in data &&
-            typeof (data as { error?: unknown }).error === "string"
-        ) {
-            return (data as { error: string }).error;
-        }
-
-        return fallback;
-    };
+    const [conflict, setConflict] = useState<{
+        latest: AdminProject | null;
+    } | null>(null);
+    const [isReloadingProject, setIsReloadingProject] = useState(false);
+    // State updates arrive after a second click, so a ref guards the request.
+    const isSavingRef = useRef(false);
 
     useEffect(() => {
         if (!isStatusModalOpen || programs.length > 0) {
@@ -144,42 +149,46 @@ export const useProjectStatusActions = (): {
         void loadCoOwnerUsers();
     }, [coOwnerUserOptions.length, isStatusModalOpen]);
 
-    useEffect(() => {
-        if (!isStatusModalOpen || !selectedProjectForStatus) {
-            return;
+    // Fill the co-owner fields once per opening. A list refresh or a reload
+    // after a conflict must not replace what the admin is editing.
+    const openedProjectId =
+        (isStatusModalOpen && selectedProjectForStatus?.id) || null;
+    const [filledProjectId, setFilledProjectId] = useState<string | null>(null);
+    if (openedProjectId !== filledProjectId) {
+        setFilledProjectId(openedProjectId);
+        setConflict(null);
+        if (openedProjectId && selectedProjectForStatus) {
+            const draft = toAdminProjectDraft(selectedProjectForStatus);
+            setAllowCoOwners(draft.allowCoOwners);
+            setSelectedCoOwnerUserIds(draft.coOwnerUserIds);
         }
+    }
 
-        const frameId = window.requestAnimationFrame(() => {
-            const assignedCoOwnerIds = (
-                selectedProjectForStatus.coOwners ?? []
-            ).map((coOwner) => coOwner.id);
+    // Lets a slow reload notice that the form was closed or shows another project.
+    const openedProjectIdRef = useRef<string | null>(null);
+    useEffect(() => {
+        openedProjectIdRef.current = openedProjectId;
+    }, [openedProjectId]);
 
-            setAllowCoOwners(
-                (selectedProjectForStatus.allowCoOwners ?? false) ||
-                    assignedCoOwnerIds.length > 0,
-            );
-            setSelectedCoOwnerUserIds(assignedCoOwnerIds);
-        });
-
-        return () => window.cancelAnimationFrame(frameId);
-    }, [isStatusModalOpen, selectedProjectForStatus]);
-
-    // Open status modal
-    const openStatusModal = (project: AdminProject): void => {
-        const assignedCoOwnerIds = (project.coOwners ?? []).map(
-            (coOwner) => coOwner.id,
-        );
-
-        setSelectedProjectForStatus(project);
-        setNewStatus(project.status);
-        setStatusNote(project.statusNote || "");
-        setSelectedProgramId(project.programId || "");
-        setAllowCoOwners((project.allowCoOwners ?? false) || assignedCoOwnerIds.length > 0);
-        setSelectedCoOwnerUserIds(assignedCoOwnerIds);
-        setIsStatusModalOpen(true);
+    const draft: AdminProjectDraft = {
+        status: newStatus,
+        statusNote,
+        programId: selectedProgramId,
+        allowCoOwners,
+        coOwnerUserIds: selectedCoOwnerUserIds,
     };
+    const changes = selectedProjectForStatus
+        ? getAdminProjectChanges(selectedProjectForStatus, draft)
+        : {};
+    const hasProjectChanges = Object.keys(changes).length > 0;
+    const changesCoOwners =
+        changes.allowCoOwners !== undefined ||
+        changes.coOwnerUserIds !== undefined;
+    const coOwnerSelectionError =
+        changesCoOwners && allowCoOwners && selectedCoOwnerUserIds.length === 0
+            ? "กรุณาเลือกเจ้าของร่วมอย่างน้อย 1 คน"
+            : null;
 
-    // Close status modal
     const closeStatusModal = (): void => {
         setIsStatusModalOpen(false);
         setSelectedProjectForStatus(null);
@@ -190,115 +199,122 @@ export const useProjectStatusActions = (): {
         setSelectedCoOwnerUserIds([]);
     };
 
-    // Handle update project status
-    const handleUpdateProjectStatus = async (): Promise<void> => {
-        if (!selectedProjectForStatus || !newStatus) return;
-
-        const originalCoOwnerIds = (selectedProjectForStatus.coOwners ?? []).map(
-            (coOwner) => coOwner.id,
-        );
-        const originalAllowCoOwners =
-            (selectedProjectForStatus.allowCoOwners ?? false) ||
-            originalCoOwnerIds.length > 0;
-        const hasStatusChanges =
-            newStatus !== selectedProjectForStatus.status ||
-            statusNote !== (selectedProjectForStatus.statusNote || "") ||
-            selectedProgramId !== (selectedProjectForStatus.programId || "");
-        const hasCoOwnerChanges =
-            allowCoOwners !== originalAllowCoOwners ||
-            !areSameStringSets(selectedCoOwnerUserIds, originalCoOwnerIds);
-
-        if (!hasStatusChanges && !hasCoOwnerChanges) {
-            return;
-        }
-
-        if (allowCoOwners && selectedCoOwnerUserIds.length === 0) {
-            toast.error("กรุณาเลือกเจ้าของร่วมอย่างน้อย 1 คน");
-            return;
-        }
-
-        setIsUpdatingStatus(true);
+    const refreshProjects = async (): Promise<boolean> => {
         try {
-            let successMessage = "บันทึกการเปลี่ยนแปลงโครงการสำเร็จแล้ว";
-
-            if (hasStatusChanges) {
-                const response = await fetch(API_ROUTES.ADMIN_PROJECTS, {
-                    method: "PUT",
-                    headers: {
-                        "Content-Type": "application/json",
-                    },
-                    body: JSON.stringify({
-                        projectId: selectedProjectForStatus.id,
-                        status: newStatus,
-                        statusNote,
-                        programId: selectedProgramId
-                            ? Number(selectedProgramId)
-                            : null,
-                    }),
-                });
-
-                if (!response.ok) {
-                    const data: unknown = await response.json().catch(() => null);
-                    throw new Error(
-                        getErrorMessage(
-                            data,
-                            "ไม่สามารถอัปเดตสถานะโครงการได้ กรุณาลองใหม่อีกครั้ง",
-                        ),
-                    );
-                }
-
-                const result = (await response.json()) as { message?: string };
-                successMessage = result.message || successMessage;
-            }
-
-            if (hasCoOwnerChanges) {
-                const coOwnersResponse = await fetch(
-                    API_ROUTES.ADMIN_PROJECT_CO_OWNERS,
-                    {
-                        method: "PUT",
-                        headers: {
-                            "Content-Type": "application/json",
-                        },
-                        body: JSON.stringify({
-                            projectId: selectedProjectForStatus.id,
-                            allowCoOwners,
-                            coOwnerUserIds: selectedCoOwnerUserIds.map(Number),
-                        }),
-                    },
-                );
-
-                if (!coOwnersResponse.ok) {
-                    const data: unknown = await coOwnersResponse
-                        .json()
-                        .catch(() => null);
-                    throw new Error(
-                        getErrorMessage(
-                            data,
-                            "ไม่สามารถอัปเดตเจ้าของร่วมโครงการได้ กรุณาลองใหม่อีกครั้ง",
-                        ),
-                    );
-                }
-
-                const result = (await coOwnersResponse.json()) as {
-                    message?: string;
-                };
-                successMessage = result.message || successMessage;
-            }
-
             await fetchProjects();
-
-            closeStatusModal();
-
-            toast.success(successMessage);
+            return true;
         } catch (error: unknown) {
-            console.error("Failed to update project:", error);
-            toast.error("บันทึกการเปลี่ยนแปลงโครงการไม่สำเร็จ", {
+            console.error("Failed to refresh projects:", error);
+            return false;
+        }
+    };
+
+    const reloadLatestProject = async (): Promise<void> => {
+        if (!selectedProjectForStatus || isReloadingProject) return;
+
+        setIsReloadingProject(true);
+        try {
+            const response = await fetch(
+                `${API_ROUTES.ADMIN_PROJECTS}/${selectedProjectForStatus.id}`,
+                { cache: "no-store" },
+            );
+            if (!response.ok) {
+                throw await readApiRequestError(
+                    response,
+                    "ไม่สามารถโหลดข้อมูลล่าสุดได้ กรุณาลองใหม่อีกครั้ง",
+                );
+            }
+            const { project: latest } = (await response.json()) as {
+                project: AdminProject;
+            };
+            if (openedProjectIdRef.current !== latest.id) return;
+            const next = rebaseAdminProjectDraft(
+                selectedProjectForStatus,
+                latest,
+                draft,
+            );
+            setSelectedProjectForStatus(latest);
+            setNewStatus(next.status);
+            setStatusNote(next.statusNote);
+            setSelectedProgramId(next.programId);
+            setAllowCoOwners(next.allowCoOwners);
+            setSelectedCoOwnerUserIds(next.coOwnerUserIds);
+            setConflict({ latest });
+            void refreshProjects();
+        } catch (error: unknown) {
+            console.error("Failed to reload project:", error);
+            toast.error("โหลดข้อมูลล่าสุดไม่สำเร็จ", {
                 description:
-                    error instanceof Error
+                    error instanceof ApiRequestError
                         ? error.message
-                        : "ไม่สามารถบันทึกการเปลี่ยนแปลงโครงการได้ กรุณาลองใหม่อีกครั้ง",
+                        : "กรุณาตรวจสอบการเชื่อมต่อแล้วลองใหม่อีกครั้ง",
             });
         } finally {
+            setIsReloadingProject(false);
+        }
+    };
+
+    // One save is one request. The server applies all of it or none of it.
+    const handleUpdateProjectStatus = async (): Promise<void> => {
+        if (
+            !selectedProjectForStatus ||
+            !hasProjectChanges ||
+            (conflict !== null && conflict.latest === null) ||
+            isSavingRef.current
+        ) {
+            return;
+        }
+        if (coOwnerSelectionError) {
+            toast.error(coOwnerSelectionError);
+            return;
+        }
+
+        isSavingRef.current = true;
+        setIsUpdatingStatus(true);
+        try {
+            const response = await fetch(API_ROUTES.ADMIN_PROJECTS, {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    projectId: selectedProjectForStatus.id,
+                    expectedVersion: selectedProjectForStatus.version,
+                    ...changes,
+                }),
+            });
+            if (!response.ok) {
+                throw await readApiRequestError(
+                    response,
+                    "ไม่สามารถบันทึกการเปลี่ยนแปลงโครงการได้ กรุณาลองใหม่อีกครั้ง",
+                );
+            }
+
+            // The save is committed from here on, whatever happens next.
+            const result = (await response
+                .json()
+                .catch(() => null)) as SaveProjectResponse | null;
+            closeStatusModal();
+            toast.success(
+                result?.message ?? "บันทึกการเปลี่ยนแปลงโครงการสำเร็จแล้ว",
+            );
+            if (!(await refreshProjects())) {
+                toast.warning("บันทึกแล้ว แต่โหลดรายการล่าสุดไม่สำเร็จ", {
+                    description: "กรุณารีเฟรชหน้าเพื่อดูข้อมูลล่าสุด",
+                });
+            }
+        } catch (error: unknown) {
+            if (isProjectVersionConflict(error)) {
+                setConflict({ latest: null });
+            } else {
+                console.error("Failed to update project:", error);
+            }
+            toast.error("บันทึกการเปลี่ยนแปลงโครงการไม่สำเร็จ", {
+                description:
+                    error instanceof ApiRequestError
+                        ? error.message
+                        : "ยังยืนยันผลการบันทึกไม่ได้ กรุณาตรวจสอบการเชื่อมต่อแล้วลองใหม่อีกครั้ง",
+            });
+        } finally {
+            isSavingRef.current = false;
             setIsUpdatingStatus(false);
         }
     };
@@ -315,7 +331,11 @@ export const useProjectStatusActions = (): {
         setAllowCoOwners,
         selectedCoOwnerUserIds,
         setSelectedCoOwnerUserIds,
-        openStatusModal,
+        hasProjectChanges,
+        coOwnerSelectionError,
+        conflict,
+        isReloadingProject,
+        reloadLatestProject,
         closeStatusModal,
         handleUpdateProjectStatus,
     };

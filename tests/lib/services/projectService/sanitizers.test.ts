@@ -49,6 +49,7 @@ const createRawProject = (overrides?: Partial<RawProject>): RawProject => ({
     status: "กำลังดำเนินการ",
     statusNote: null,
     created_at: mockDate,
+    version: 1,
     updated_at: mockDate,
     user: { id: BigInt(100), name: "Test User", email: "test@example.com" },
     files: [],

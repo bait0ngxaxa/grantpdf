@@ -30,6 +30,7 @@ const project: Project = {
     description: "รายละเอียด",
     status: "กำลังดำเนินการ",
     created_at: "2026-01-01T00:00:00.000Z",
+    version: 1,
     updated_at: "2026-01-01T00:00:00.000Z",
     files: [],
     reports: [],

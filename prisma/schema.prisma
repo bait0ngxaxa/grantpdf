@@ -99,6 +99,9 @@ model Project {
   updated_at DateTime? @updatedAt @default(now()) @db.Timestamp(6)
   deletedAt  DateTime? @map("deleted_at") @db.Timestamp(6)
 
+  /// Optimistic concurrency token. Every committed change to shared project state adds one.
+  version Int @default(1)
+
   userId Int
 
   program Program? @relation(fields: [programId], references: [id], onDelete: SetNull)

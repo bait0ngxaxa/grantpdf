@@ -1,9 +1,13 @@
 import { type NextRequest, NextResponse } from "next/server";
 import { isGuardError, requireUserSession } from "@/lib/server/auth/guards";
-import { updateProjectSchema } from "@/lib/validation/schemas";
-import { parsePositiveIntId } from "@/lib/shared/http/id";
-import { publicApiError } from "@/lib/shared/http/apiError";
 import {
+    projectVersionQuerySchema,
+    updateProjectSchema,
+} from "@/lib/validation/schemas";
+import { parsePositiveIntId } from "@/lib/shared/http/id";
+import { isPublicApiError, publicApiError } from "@/lib/shared/http/apiError";
+import {
+    getEditableProject,
     updateProjectWithAudit,
     deleteProjectWithAudit,
 } from "@/lib/services/projectService";
@@ -16,6 +20,33 @@ import {
     rateLimitExceededResponse,
     validationErrorResponse,
 } from "@/lib/api/responses";
+
+// GET: ข้อมูลล่าสุดของโครงการสำหรับฟอร์มแก้ไข
+export async function GET(
+    _req: NextRequest,
+    { params }: { params: Promise<{ id: string }> },
+): Promise<NextResponse> {
+    try {
+        const guard = await requireUserSession();
+        if (isGuardError(guard)) return guard;
+
+        const projectId = parsePositiveIntId((await params).id);
+        const project =
+            projectId === null
+                ? null
+                : await getEditableProject(projectId, guard.userId);
+        if (!project) {
+            return NextResponse.json(
+                { error: "ไม่พบโครงการ" },
+                { status: 404 },
+            );
+        }
+        return NextResponse.json({ project });
+    } catch (error) {
+        console.error("Error fetching project:", error);
+        return publicErrorResponse(error, "ไม่สามารถโหลดข้อมูลโครงการได้");
+    }
+}
 
 // PUT: อัพเดตโครงการ
 export async function PUT(
@@ -50,13 +81,14 @@ export async function PUT(
                 getFirstValidationMessage(parsed.error),
             );
         }
-        const { name, description } = parsed.data;
+        const { expectedVersion, name, description } = parsed.data;
         const guard = await requireUserSession();
         if (isGuardError(guard)) return guard;
 
         const updatedProject = await updateProjectWithAudit(
             projectId,
             guard.userId,
+            expectedVersion,
             name,
             description && description.trim() !== "" ? description : undefined,
             buildAuditContext(guard.session, req),
@@ -79,7 +111,9 @@ export async function PUT(
             );
         }
 
-        console.error("Error updating project:", error);
+        if (!isPublicApiError(error)) {
+            console.error("Error updating project:", error);
+        }
         return publicErrorResponse(error, "ไม่สามารถอัปเดตโครงการได้");
     }
 }
@@ -110,12 +144,22 @@ export async function DELETE(
             throw publicApiError(400, "รหัสโครงการไม่ถูกต้อง");
         }
 
+        const parsedVersion = projectVersionQuerySchema.safeParse(
+            new URL(req.url).searchParams.get("expectedVersion"),
+        );
+        if (!parsedVersion.success) {
+            return validationErrorResponse(
+                getFirstValidationMessage(parsedVersion.error),
+            );
+        }
+
         const guard = await requireUserSession();
         if (isGuardError(guard)) return guard;
 
         await deleteProjectWithAudit(
             projectId,
             guard.userId,
+            parsedVersion.data,
             buildAuditContext(guard.session, req),
         );
 
@@ -140,7 +184,9 @@ export async function DELETE(
             );
         }
 
-        console.error("Error deleting project:", error);
+        if (!isPublicApiError(error)) {
+            console.error("Error deleting project:", error);
+        }
         return publicErrorResponse(error, "ไม่สามารถลบโครงการได้");
     }
 }

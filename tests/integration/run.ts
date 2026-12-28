@@ -1,7 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { testDatabase } from "./target";
+import { verifyVersionUpgrade } from "./upgrade";
+
+const VERSION_MIGRATION = "20261228090000_add_project_version";
 
 function docker(args: string[], env = process.env, input?: string): string {
     const wsl = process.platform === "win32" && process.env.GRANTPDF_WSL === "1";
@@ -89,6 +95,32 @@ async function main(): Promise<void> {
         const prisma = "node_modules/prisma/build/index.js";
         const schema = "prisma/schema.prisma";
         run(prisma, "db", "execute", "--schema", schema, "--file", "tests/integration/ready.sql");
+
+        const previous = mkdtempSync(join(tmpdir(), "grant-schema-"));
+        try {
+            cpSync("prisma/migrations", join(previous, "migrations"), {
+                recursive: true,
+                filter: (path) => !path.includes(VERSION_MIGRATION),
+            });
+            writeFileSync(
+                join(previous, "prisma.config.mjs"),
+                `export default ${JSON.stringify({
+                    schema: resolve(schema),
+                    migrations: { path: join(previous, "migrations") },
+                })};`,
+            );
+            run(prisma, "migrate", "deploy", "--config", join(previous, "prisma.config.mjs"));
+            await verifyVersionUpgrade(testDatabase(env), () => run(prisma, "migrate", "deploy"));
+        } finally {
+            rmSync(previous, { recursive: true, force: true });
+        }
+        // Continue on an empty database, so the seeded rows reach no other check.
+        docker(
+            ["exec", "-i", id, "sh", "-c", 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot'],
+            process.env,
+            `DROP DATABASE grantpdf_ci;
+             CREATE DATABASE grantpdf_ci CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`,
+        );
         run(prisma, "migrate", "deploy");
         run(
             prisma,

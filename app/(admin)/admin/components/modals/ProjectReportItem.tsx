@@ -2,7 +2,7 @@
 
 import React from "react";
 import { Button } from "@/components/ui";
-import { REPORT_STATUS } from "@/lib/shared/constants";
+import { REPORT_STATUS, type ReportReviewStatus } from "@/lib/shared/constants";
 import { PROJECT_REPORT_NOTE_MAX_LENGTH } from "@/lib/validation/constants";
 import { getReportStatusColor, getReportTypeColor } from "@/lib/shared/utils";
 import type { AdminProjectReport } from "@/type";
@@ -24,7 +24,7 @@ interface ProjectReportItemProps {
     isUpdating: boolean;
     onAdminNoteChange: (reportId: string, value: string) => void;
     onDownload: (fileId: string) => void;
-    onUpdate: (reportId: string, status: string) => void;
+    onUpdate: (reportId: string, status: ReportReviewStatus) => void;
 }
 
 export const ProjectReportItem: React.FC<ProjectReportItemProps> = ({

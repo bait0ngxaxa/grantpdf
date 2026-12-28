@@ -4,12 +4,10 @@ export {
     getProjectSummariesByUserId,
     getUserProjectStats,
     getProjectsByUserIdPaginated,
-    updateProjectStatus,
-    updateProjectStatusWithAudit,
+    updateAdminProjectWithAudit,
     createProjectWithAudit,
     updateProjectWithAudit,
     deleteProjectWithAudit,
-    updateProjectCoOwners,
     getUserFilesPaginated,
     getAllFilesPaginated,
 } from "./projectService";
@@ -19,7 +17,6 @@ export {
     getActivePrograms,
     getAllPrograms,
     programExists,
-    programExistsById,
     createProgram,
     updateProgram,
 } from "./programService";
@@ -60,7 +57,6 @@ export {
     createProjectReportWithFile,
     getProjectReportsForAdmin,
     getProjectReportsForUser,
-    updateProjectReportStatus,
     updateProjectReportStatusWithAudit,
 } from "./projectReportService";
 

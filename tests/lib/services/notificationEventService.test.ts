@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
     notifyProjectCoOwnersAssigned,
@@ -159,11 +160,10 @@ describe("notificationEventService", () => {
         await notifyProjectStatusUpdated(tx as never, {
             projectId: 88,
             projectName: "โครงการแจ้งเตือน",
-            ownerUserId: 7,
-            coOwnerUserIds: [9, 10],
+            recipientUserIds: [7, 9, 10],
             status: "อนุมัติ",
             actorUserId: 1,
-            updatedAt: new Date("2026-06-26T01:00:00.000Z"),
+            version: 4,
         });
 
         expect(tx.notificationEvent.create).toHaveBeenCalledWith(
@@ -189,9 +189,9 @@ describe("notificationEventService", () => {
             projectName: "โครงการแจ้งเตือน",
             reportType: "รายงานความก้าวหน้า",
             status: "อนุมัติแล้ว",
-            ownerUserId: 7,
-            coOwnerUserIds: [9, 10],
+            recipientUserIds: [7, 9, 10],
             actorUserId: 1,
+            reviewedAt: new Date("2026-06-26T01:00:00.000Z"),
         });
 
         expect(tx.notificationEvent.create).toHaveBeenCalledWith(
@@ -214,10 +214,10 @@ describe("notificationEventService", () => {
         await notifyProjectStatusUpdated(tx as never, {
             projectId: 88,
             projectName: "โครงการแจ้งเตือน",
-            ownerUserId: 1,
+            recipientUserIds: [1],
             status: "อนุมัติ",
             actorUserId: 1,
-            updatedAt: new Date("2026-06-26T01:00:00.000Z"),
+            version: 4,
         });
 
         expect(tx.notificationEvent.create).toHaveBeenCalledWith(
@@ -265,7 +265,7 @@ describe("notificationEventService", () => {
             projectName: "โครงการเจ้าของร่วม",
             assignedUserIds: [5, 7],
             actorUserId: 1,
-            assignedAt: new Date("2026-06-26T01:00:00.000Z"),
+            version: 4,
         });
 
         expect(tx.notificationEvent.create).toHaveBeenCalledTimes(1);
@@ -290,7 +290,7 @@ describe("notificationEventService", () => {
             projectName: "โครงการเจ้าของร่วม",
             assignedUserIds: [1],
             actorUserId: 1,
-            assignedAt: new Date("2026-06-26T01:00:00.000Z"),
+            version: 4,
         });
 
         expect(tx.notificationEvent.create).toHaveBeenCalledTimes(1);
@@ -304,5 +304,53 @@ describe("notificationEventService", () => {
                 }),
             }),
         );
+    });
+
+    const duplicate = new Prisma.PrismaClientKnownRequestError("duplicate", {
+        code: "P2002",
+        clientVersion: "test",
+    });
+
+    it("fails instead of hiding a duplicate event of a committed change", async () => {
+        tx.notificationEvent.create.mockRejectedValue(duplicate);
+        const project = { projectId: 88, projectName: "โครงการ", actorUserId: 1 };
+
+        await expect(
+            notifyProjectStatusUpdated(tx as never, {
+                ...project,
+                recipientUserIds: [7],
+                status: "อนุมัติ",
+                version: 4,
+            }),
+        ).rejects.toBe(duplicate);
+        await expect(
+            notifyProjectReportReviewed(tx as never, {
+                ...project,
+                reportId: 44,
+                reportType: "รายงานความก้าวหน้า",
+                status: "อนุมัติแล้ว",
+                recipientUserIds: [7],
+                reviewedAt: new Date(0),
+            }),
+        ).rejects.toBe(duplicate);
+        await expect(
+            notifyProjectCoOwnersAssigned(tx as never, {
+                ...project,
+                assignedUserIds: [7],
+                version: 4,
+            }),
+        ).rejects.toBe(duplicate);
+    });
+
+    it("still announces a restored project only once", async () => {
+        tx.user.findMany.mockResolvedValue([{ id: 1 }]);
+        tx.notificationEvent.create.mockRejectedValue(duplicate);
+        await expect(
+            notifyProjectCreated(tx as never, {
+                projectId: 88,
+                projectName: "โครงการ",
+                actorUserId: 7,
+            }),
+        ).resolves.toBeUndefined();
     });
 });

@@ -149,11 +149,20 @@ export interface UserDocumentsApiResponse {
 // ============================================
 
 export interface ProjectStatusUpdateRequest {
-    status: string;
+    projectId: string;
+    expectedVersion: number;
+    status?: string;
+    /** Empty clears the note. Omitted keeps it. */
     statusNote?: string;
+    /** Null clears the program. Omitted keeps it. */
+    programId?: number | null;
+    allowCoOwners?: boolean;
+    coOwnerUserIds?: number[];
 }
 
 export interface ProjectStatusUpdateResponse {
     success: boolean;
-    project: Project;
+    changed: boolean;
+    project: AdminProject;
+    message: string;
 }

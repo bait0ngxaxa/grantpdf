@@ -5,7 +5,6 @@ export {
 
 export {
     createProjectReportWithFile,
-    updateProjectReportStatus,
     updateProjectReportStatusWithAudit,
 } from "./mutations";
 
