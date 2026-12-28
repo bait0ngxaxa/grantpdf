@@ -1,16 +1,15 @@
 import { parseActorUserId, toPrismaJsonValue } from "@/lib/server/audit/auditUtils";
-import { FILE_DELETION_STATUS } from "@/lib/shared/constants";
 import { prisma } from "@/lib/server/db";
 import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
 import { PROJECT_NAME_MAX_LENGTH } from "@/lib/validation/constants";
-import type { Project } from "@prisma/client";
 import { Prisma } from "@prisma/client";
 import { buildProjectAccessWhere } from "./projectAccess";
 import {
     getProjectDashboardUserIds,
-    toProjectWithStringId,
+    PROJECT_MUTATION_SELECT,
+    toProjectMutationResult,
 } from "./mutationShared";
-import type { ProjectAuditContext } from "./types";
+import type { ProjectAuditContext, ProjectMutationResult } from "./types";
 
 function normalizeProjectText(
     name: string,
@@ -37,11 +36,11 @@ export async function updateProjectWithAudit(
     name: string,
     description: string | undefined,
     audit: ProjectAuditContext,
-): Promise<{ id: string } & Omit<Project, "id">> {
+): Promise<ProjectMutationResult> {
     const normalized = normalizeProjectText(name, description);
 
     let updatedProject: {
-        project: Awaited<ReturnType<typeof prisma.project.update>>;
+        project: ProjectMutationResult;
         affectedUserIds: number[];
     };
 
@@ -76,14 +75,7 @@ export async function updateProjectWithAudit(
 
             const updated = await tx.project.findFirst({
                 where: buildProjectAccessWhere(projectId, userId),
-                include: {
-                    files: { where: { deletionStatus: FILE_DELETION_STATUS.ACTIVE } },
-                    _count: {
-                        select: {
-                            files: { where: { deletionStatus: FILE_DELETION_STATUS.ACTIVE } },
-                        },
-                    },
-                },
+                select: PROJECT_MUTATION_SELECT,
             });
             if (!updated) {
                 throw new Error("PROJECT_NOT_FOUND");
@@ -111,7 +103,7 @@ export async function updateProjectWithAudit(
             });
 
             return {
-                project: updated,
+                project: toProjectMutationResult(updated),
                 affectedUserIds: getProjectDashboardUserIds(existing),
             };
         });
@@ -126,10 +118,7 @@ export async function updateProjectWithAudit(
     }
 
     await invalidateDashboardStats(updatedProject.affectedUserIds);
-    return toProjectWithStringId(updatedProject.project as Project & {
-        files: unknown[];
-        _count: { files: number };
-    });
+    return updatedProject.project;
 }
 
 export async function deleteProjectWithAudit(

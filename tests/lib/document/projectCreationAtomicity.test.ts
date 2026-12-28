@@ -1,237 +1,208 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type * as ProjectServiceModule from "@/lib/services/projectService";
 
 const mocks = vi.hoisted(() => ({
     transaction: vi.fn(),
-    findProjectByNameAndUser: vi.fn(),
-    findProjectByIdAndUser: vi.fn(),
-    createProject: vi.fn(),
-    reserveStorageQuota: vi.fn(),
-    projectDeleteMany: vi.fn(),
-    projectUpdateMany: vi.fn(),
-    notificationFindMany: vi.fn(),
-    notificationDeleteMany: vi.fn(),
-    userFileCreate: vi.fn(),
-    invalidateDashboardStats: vi.fn(),
+    resolveDocumentProject: vi.fn(),
+    projectCreate: vi.fn(),
+    render: vi.fn(),
+    writeBuffer: vi.fn(),
+    readFile: vi.fn(),
+    existsSync: vi.fn(),
     saveDocumentToStorage: vi.fn(),
 }));
 
 vi.mock("@/lib/server/db", () => ({
-    prisma: {
-        $transaction: mocks.transaction,
-    },
+    prisma: { $transaction: mocks.transaction },
 }));
-
-vi.mock("@/lib/services/projectService", () => ({
-    findProjectByNameAndUser: mocks.findProjectByNameAndUser,
-    findProjectByIdAndUser: mocks.findProjectByIdAndUser,
-    createProject: mocks.createProject,
+vi.mock("@/lib/services/projectService", async (importOriginal) => ({
+    ...(await importOriginal<typeof ProjectServiceModule>()),
+    resolveDocumentProject: mocks.resolveDocumentProject,
 }));
-
-vi.mock("@/lib/services/storageQuotaService", () => ({
-    reserveStorageQuota: mocks.reserveStorageQuota,
-}));
-
-vi.mock("@/lib/services/notificationEventService", () => ({
-    notifyProjectDocumentUploaded: vi.fn(),
-}));
-
-vi.mock("@/lib/services/dashboardStatsCache", () => ({
-    invalidateDashboardStats: mocks.invalidateDashboardStats,
-}));
-
 vi.mock("@/lib/document/templateRenderer", () => ({
     loadTemplate: vi.fn().mockResolvedValue(Buffer.from("template")),
-    createDocxRenderer: vi.fn().mockReturnValue({
-        render: vi.fn(),
-        getZip: vi.fn().mockReturnValue({
-            generate: vi.fn().mockReturnValue(new Uint8Array([1])),
-        }),
-    }),
+    createDocxRenderer: vi.fn(() => ({
+        render: mocks.render,
+        getZip: () => ({ generate: () => new Uint8Array([1]) }),
+    })),
 }));
-
 vi.mock("@/lib/document/storage", () => ({
     saveDocumentToStorage: mocks.saveDocumentToStorage,
 }));
+vi.mock("fs", () => ({ default: { existsSync: mocks.existsSync } }));
+vi.mock("exceljs", () => ({
+    default: {
+        Workbook: class {
+            xlsx = { readFile: mocks.readFile, writeBuffer: mocks.writeBuffer };
+            getWorksheet(): { eachRow: () => void } {
+                return { eachRow: (): void => undefined };
+            }
+        },
+    },
+}));
 
-import {
-    createUserFileRecord,
-    findOrCreateProject,
-    withDocumentProjectCompensation,
-} from "@/lib/document/projectService";
-import { isProjectError } from "@/lib/document";
+import { fixThaiDistributed } from "@/lib/document/fixThaiwordUtils";
+import { resolveDocumentProjectFromForm } from "@/lib/document/projectService";
 import { handleFormProjectGeneration } from "@/lib/document/handlers/formProjectHandler";
+import { handleSummaryGeneration } from "@/lib/document/handlers/summaryHandler";
 
-describe("document project creation atomicity", () => {
-    let projectExists: boolean;
-    let projectDeletedAt: Date | null;
+function createForm(fields: Record<string, string> = {}): FormData {
+    const formData = new FormData();
+    const text = "ข้อมูล";
+    for (const [key, value] of Object.entries({
+        projectName: "โครงการใหม่",
+        fileName: "เอกสาร",
+        programId: "3",
+        contractNumber: text,
+        organize: text,
+        projectOwner: text,
+        projectReview: text,
+        coordinator: text,
+        projectCode: text,
+        projectActivity: text,
+        projectNhf: text,
+        projectCo: text,
+        month: "3",
+        timeline: text,
+        sec1: "1",
+        sec2: "2",
+        sec3: "3",
+        sum: "6",
+        funds: text,
+        ...fields,
+    })) {
+        formData.set(key, value);
+    }
+    return formData;
+}
 
+describe("document generation changes no project before persistence", () => {
     beforeEach(() => {
-        vi.clearAllMocks();
-        projectExists = false;
-        projectDeletedAt = null;
-
-        mocks.findProjectByNameAndUser.mockResolvedValue(null);
-        mocks.createProject.mockImplementation(async () => {
-            projectExists = true;
-            return {
-                id: "88",
-                name: "โครงการใหม่",
-                description: "สร้างจากเอกสาร",
-                origin: "created",
-                previousDeletedAt: null,
-            };
-        });
-        mocks.reserveStorageQuota.mockResolvedValue(false);
-        mocks.saveDocumentToStorage.mockRejectedValue(
-            new Error("STORAGE_QUOTA_EXCEEDED"),
-        );
-        mocks.notificationFindMany.mockResolvedValue([]);
-        mocks.notificationDeleteMany.mockResolvedValue({ count: 0 });
-        mocks.projectDeleteMany.mockImplementation(async () => {
-            if (!projectExists) return { count: 0 };
-            projectExists = false;
-            projectDeletedAt = null;
-            return { count: 1 };
-        });
-        mocks.projectUpdateMany.mockImplementation(async () => {
-            projectDeletedAt = new Date("2026-06-27T01:00:00.000Z");
-            return { count: 1 };
-        });
-
-        const transactionClient = {
-            $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
-            project: {
-                findUnique: vi.fn().mockResolvedValue({ userId: 7 }),
-                deleteMany: mocks.projectDeleteMany,
-                updateMany: mocks.projectUpdateMany,
-            },
-            notificationEvent: {
-                findMany: mocks.notificationFindMany,
-                deleteMany: mocks.notificationDeleteMany,
-            },
-            userFile: { create: mocks.userFileCreate },
-        };
-        mocks.transaction.mockImplementation(async (callback) =>
-            callback(transactionClient),
-        );
-    });
-
-    it("removes a newly created project when document persistence fails", async () => {
-        const resolution = await findOrCreateProject(
-            7,
-            "โครงการใหม่",
-            null,
-            3,
-            "สร้างจากเอกสาร",
-        );
-        if (isProjectError(resolution)) {
-            throw new Error("PROJECT_RESOLUTION_FAILED");
-        }
-
-        expect(resolution).toEqual({
-            project: {
-                id: 88,
-                name: "โครงการใหม่",
-                description: "สร้างจากเอกสาร",
-            },
-            origin: "created",
-            previousDeletedAt: null,
-        });
-
-        await expect(
-            withDocumentProjectCompensation(resolution, 7, () =>
-                createUserFileRecord({
-                    userId: 7,
-                    projectId: resolution.project.id,
-                    originalFileName: "เอกสารล้มเหลว",
-                    storagePath: "storage/documents/failed.docx",
-                    fileSize: 256,
-                }),
-            ),
-        ).rejects.toThrow("STORAGE_QUOTA_EXCEEDED");
-
-        expect(projectExists).toBe(false);
-        expect(mocks.projectDeleteMany).toHaveBeenCalledWith({
-            where: {
-                id: 88,
-                userId: 7,
-                deletedAt: null,
-                files: { none: {} },
-                reports: { none: {} },
-                coOwners: { none: {} },
-            },
-        });
-    });
-
-    it("compensates the project through the form-project handler failure path", async () => {
-        const formData = new FormData();
-        formData.set("projectName", "โครงการใหม่");
-        formData.set("fileName", "เอกสารล้มเหลว");
-        formData.set("programId", "3");
-
-        await expect(
-            handleFormProjectGeneration(formData, 7),
-        ).rejects.toThrow("STORAGE_QUOTA_EXCEEDED");
-
-        expect(projectExists).toBe(false);
-        expect(mocks.projectDeleteMany).toHaveBeenCalledTimes(1);
-    });
-
-    it("restores an archived project when document persistence fails", async () => {
-        const archivedAt = new Date("2026-06-27T01:00:00.000Z");
-        projectExists = true;
-        projectDeletedAt = archivedAt;
-        mocks.createProject.mockResolvedValue({
-            id: "88",
+        vi.resetAllMocks();
+        mocks.existsSync.mockReturnValue(true);
+        mocks.writeBuffer.mockResolvedValue(new ArrayBuffer(1));
+        mocks.resolveDocumentProject.mockResolvedValue({
+            projectId: null,
             name: "โครงการใหม่",
-            description: "สร้างจากเอกสาร",
-            origin: "restored",
-            previousDeletedAt: archivedAt,
+            programId: 3,
+            description: "",
         });
+    });
 
-        const resolution = await findOrCreateProject(
-            7,
-            "โครงการใหม่",
-            null,
-            3,
-            "สร้างจากเอกสาร",
+    it.each([
+        ["template read", mocks.readFile],
+        ["workbook serialization", mocks.writeBuffer],
+    ])("stops before persistence when %s fails", async (_name, step) => {
+        step.mockRejectedValueOnce(new Error("STEP_FAILED"));
+        await expect(handleSummaryGeneration(createForm(), 7)).rejects.toThrow(
+            "STEP_FAILED",
         );
-        if (isProjectError(resolution)) {
-            throw new Error("PROJECT_RESOLUTION_FAILED");
-        }
+        expect(mocks.saveDocumentToStorage).not.toHaveBeenCalled();
+        expect(mocks.transaction).not.toHaveBeenCalled();
+    });
 
-        expect(resolution).toMatchObject({
-            origin: "restored",
-            previousDeletedAt: archivedAt,
+    it("returns 404 without persistence when the workbook template is missing", async () => {
+        mocks.existsSync.mockReturnValue(false);
+        const response = await handleSummaryGeneration(createForm(), 7);
+        expect(response.status).toBe(404);
+        expect(mocks.saveDocumentToStorage).not.toHaveBeenCalled();
+    });
+
+    it("rejects inconsistent totals before any project lookup", async () => {
+        const response = await handleSummaryGeneration(
+            createForm({ sum: "6.01" }),
+            7,
+        );
+        expect(response.status).toBe(400);
+        expect(mocks.resolveDocumentProject).not.toHaveBeenCalled();
+        expect(mocks.saveDocumentToStorage).not.toHaveBeenCalled();
+    });
+
+    it("rejects an amount submitted as a file", async () => {
+        const formData = createForm();
+        formData.set("sec1", new File(["1"], "sec1.txt"));
+        const response = await handleSummaryGeneration(formData, 7);
+        expect(response.status).toBe(400);
+        expect(mocks.saveDocumentToStorage).not.toHaveBeenCalled();
+    });
+
+    it("stops before persistence when DOCX rendering fails", async () => {
+        mocks.render.mockImplementationOnce(() => {
+            throw new Error("RENDER_FAILED");
         });
-
         await expect(
-            withDocumentProjectCompensation(resolution, 7, () =>
-                createUserFileRecord({
-                    userId: 7,
-                    projectId: resolution.project.id,
-                    originalFileName: "เอกสารล้มเหลว",
-                    storagePath: "storage/documents/failed.docx",
-                    fileSize: 256,
-                }),
-            ),
-        ).rejects.toThrow("STORAGE_QUOTA_EXCEEDED");
+            handleFormProjectGeneration(createForm(), 7),
+        ).rejects.toThrow("RENDER_FAILED");
+        expect(mocks.saveDocumentToStorage).not.toHaveBeenCalled();
+    });
 
-        expect(projectDeletedAt).toEqual(archivedAt);
-        expect(mocks.projectDeleteMany).not.toHaveBeenCalled();
-        expect(mocks.projectUpdateMany).toHaveBeenCalledWith({
-            where: {
-                id: 88,
-                userId: 7,
-                deletedAt: null,
-                files: { none: {} },
-                reports: { none: {} },
-                coOwners: { none: {} },
-            },
-            data: {
-                deletedAt: archivedAt,
-                updated_at: expect.any(Date),
-            },
+    it("propagates storage failures without a separate project mutation", async () => {
+        mocks.saveDocumentToStorage.mockRejectedValueOnce(
+            new Error("STORAGE_PUBLICATION_INVALID"),
+        );
+        await expect(
+            handleFormProjectGeneration(createForm(), 7),
+        ).rejects.toThrow("STORAGE_PUBLICATION_INVALID");
+        expect(mocks.transaction).not.toHaveBeenCalled();
+    });
+
+    it("renders the resolved project name instead of the submitted text", async () => {
+        mocks.resolveDocumentProject.mockResolvedValueOnce({
+            projectId: 10,
+            name: "ชื่อในระบบ",
+            programId: 3,
+            description: "",
         });
+        mocks.saveDocumentToStorage.mockRejectedValueOnce(new Error("STOP"));
+        await expect(
+            handleFormProjectGeneration(createForm(), 7),
+        ).rejects.toThrow("STOP");
+        expect(mocks.render).toHaveBeenCalledWith(
+            expect.objectContaining({
+                projectName: fixThaiDistributed("ชื่อในระบบ"),
+            }),
+        );
+    });
+});
+
+describe("submitted project identifiers", () => {
+    beforeEach(() => {
+        vi.resetAllMocks();
+    });
+
+    const resolve = (formData: FormData) =>
+        resolveDocumentProjectFromForm(formData, {
+            userId: 7,
+            projectName: "ก",
+            documentTypeDescription: "ทดสอบ",
+        });
+
+    it.each(["abc", "0", "-1", "1.5", "0x10", "1e2", " ", "2147483648"])(
+        "rejects explicit programId %j",
+        async (programId) => {
+            await expect(resolve(createForm({ programId }))).rejects.toMatchObject(
+                { status: 400 },
+            );
+        },
+    );
+
+    it("treats a missing or empty programId as omitted", async () => {
+        const missing = createForm();
+        missing.delete("programId");
+        await resolve(missing);
+        await resolve(createForm({ programId: "" }));
+        expect(mocks.resolveDocumentProject).toHaveBeenCalledTimes(2);
+        for (const [input] of mocks.resolveDocumentProject.mock.calls) {
+            expect(input.programId).toBeNull();
+        }
+    });
+
+    it("rejects repeated conflicting identifiers and file values", async () => {
+        const repeated = createForm({ projectId: "1" });
+        repeated.append("projectId", "2");
+        await expect(resolve(repeated)).rejects.toMatchObject({ status: 400 });
+        const file = createForm();
+        file.set("projectId", new File(["1"], "id"));
+        await expect(resolve(file)).rejects.toMatchObject({ status: 400 });
     });
 });

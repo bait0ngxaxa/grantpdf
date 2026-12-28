@@ -1,5 +1,6 @@
 "use client";
 
+import { useCallback, type ChangeEvent } from "react";
 import {
     type UseDocumentFormOptions,
     type UseDocumentFormReturn,
@@ -7,6 +8,7 @@ import {
 import { useFormState } from "./useFormState";
 import { useFormHandlers } from "./useFormHandlers";
 import { useFormSubmit } from "./useFormSubmit";
+import { useSelectedProjectName } from "./useSelectedProjectName";
 import { checkIsDirty } from "./helpers";
 import { useDocumentAuth } from "../../contexts/DocumentAuthContext";
 
@@ -24,7 +26,7 @@ export function useDocumentForm<T extends object>({
 
     // Form state
     const {
-        formData,
+        formData: enteredFormData,
         setFormData,
         isSubmitting,
         setIsSubmitting,
@@ -38,14 +40,29 @@ export function useDocumentForm<T extends object>({
         setGeneratedFileUrl,
     } = useFormState<T>(initialData);
 
+    const { formData, trackProjectNameEdit, resetProjectNameEdit } =
+        useSelectedProjectName(enteredFormData, projectId);
+
     // Form handlers
-    const { handleChange, resetForm } = useFormHandlers({
+    const { handleChange: updateField, resetForm: resetFields } = useFormHandlers({
         initialData,
         setFormData,
         setMessage,
         setIsError,
         setGeneratedFileUrl,
     });
+
+    const handleChange = useCallback(
+        (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>): void => {
+            trackProjectNameEdit(event);
+            updateField(event);
+        },
+        [trackProjectNameEdit, updateField],
+    );
+    const resetForm = useCallback((): void => {
+        resetProjectNameEdit();
+        resetFields();
+    }, [resetProjectNameEdit, resetFields]);
 
     // Form submit
     const { handleSubmit } = useFormSubmit({
@@ -64,7 +81,7 @@ export function useDocumentForm<T extends object>({
     });
 
     // Calculate isDirty
-    const isDirty = checkIsDirty(formData);
+    const isDirty = checkIsDirty(enteredFormData);
 
     return {
         // State

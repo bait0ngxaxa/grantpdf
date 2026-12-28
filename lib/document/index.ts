@@ -4,13 +4,9 @@ export type {
     DocumentIdempotencyContext,
     DocumentRecordCompletion,
     ProjectResult,
-    ProjectResolution,
-    ProjectResolutionOrigin,
     DocxModule,
     DocxParserOptions,
 } from "./types";
-
-export { isProjectError } from "./types";
 
 // Session (re-exported from sessionService for backward compatibility)
 export {
@@ -30,18 +26,19 @@ export {
 
 // Project Service
 export {
-    findOrCreateProject,
     createUserFileRecord,
-    withDocumentProjectCompensation,
-    readProgramIdFromForm,
+    resolveDocumentProjectFromForm,
 } from "./projectService";
+export {
+    createDocumentRecorder,
+    type DocumentRecorder,
+} from "./documentRecorder";
 
 // Response
 export {
     handleDocumentError,
     buildSuccessResponse,
     createDocumentResponseBody,
-    createDocumentRecordCompletion,
 } from "./responseBuilder";
 
 // Utils

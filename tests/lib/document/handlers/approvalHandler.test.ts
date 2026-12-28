@@ -44,26 +44,12 @@ vi.mock("@/lib/document", async (importOriginal) => {
         ...actual,
         loadTemplate: vi.fn().mockResolvedValue(Buffer.from("template")),
         saveDocumentToStorage: mocks.saveDocumentToStorage,
-        findOrCreateProject: vi.fn().mockResolvedValue({
-            project: {
-                id: 10,
-                name: "โครงการทดสอบ",
-                description: null,
-            },
-            origin: "existing",
-            previousDeletedAt: null,
+        resolveDocumentProjectFromForm: vi.fn().mockResolvedValue({
+            projectId: 10,
+            name: "โครงการทดสอบ",
+            programId: 3,
+            description: "",
         }),
-        readProgramIdFromForm: vi.fn().mockReturnValue(null),
-        isProjectError: vi.fn().mockReturnValue(false),
-        buildSuccessResponse: vi.fn().mockReturnValue(
-            new Response(JSON.stringify({ success: true }), { status: 200 }),
-        ),
-        createDocumentRecordCompletion: vi.fn().mockReturnValue(undefined),
-        withDocumentProjectCompensation: async (
-            _resolution: unknown,
-            _userId: number,
-            operation: () => Promise<unknown>,
-        ): Promise<unknown> => operation(),
     };
 });
 
@@ -157,7 +143,15 @@ describe("approval handler attachment storage", () => {
         mocks.attachmentCreateMany.mockResolvedValue({ count: 1 });
         mockedTransaction.mockImplementation(async (callback) =>
             callback({
-                $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
+                $queryRaw: vi.fn().mockResolvedValue([
+                    {
+                        id: 7,
+                        name: "โครงการทดสอบ",
+                        description: null,
+                        programId: 3,
+                        deletedAt: null,
+                    },
+                ]),
                 project: { findUnique: vi.fn().mockResolvedValue({ userId: 7 }) },
                 userFile: { create: mocks.userFileCreate },
                 attachmentFile: { createMany: mocks.attachmentCreateMany },

@@ -4,13 +4,8 @@ import {
     loadTemplate,
     createDocxRenderer,
     saveDocumentToStorageInTransaction,
-    findOrCreateProject,
-    readProgramIdFromForm,
-    isProjectError,
-    createUserFileRecord,
-    buildSuccessResponse,
-    createDocumentRecordCompletion,
-    withDocumentProjectCompensation,
+    resolveDocumentProjectFromForm,
+    createDocumentRecorder,
 } from "@/lib/document";
 import { fixThaiDistributed, normalizeRichEditorText } from "../fixThaiwordUtils";
 import { formatNumericWithCommas } from "@/lib/shared/utils";
@@ -62,6 +57,12 @@ export async function handleContractGeneration(
         ? contractnumber
         : null;
 
+    const projectTarget = await resolveDocumentProjectFromForm(formData, {
+        userId,
+        projectName,
+        documentTypeDescription: "สร้างจากเอกสารสัญญาจ้างปฎิบัติงาน",
+    });
+
     // Load template
     const templateBuffer = await loadTemplate("contract.docx");
 
@@ -72,7 +73,7 @@ export async function handleContractGeneration(
 
     // Prepare data for template
     const processedData = {
-        projectName: fixThaiDistributed(projectName || ""),
+        projectName: fixThaiDistributed(projectTarget.name),
         name: fixThaiDistributed(name || ""),
         address: normalizeRichEditorText(address || ""),
         citizenid: citizenid || "",
@@ -90,69 +91,37 @@ export async function handleContractGeneration(
         witness: fixThaiDistributed(witness || ""),
     };
 
-    // Find or create project
-    const projectResolution = await findOrCreateProject(
-        userId,
-        projectName,
-        formData.get("projectId") as string | null,
-        readProgramIdFromForm(formData),
-        "สร้างจากเอกสารสัญญาจ้างปฎิบัติงาน",
-    );
-    if (isProjectError(projectResolution)) {
-        return projectResolution;
-    }
+    // The project is locked and rechecked before a contract number is allocated.
+    // All of it commits or rolls back with the file record and completion.
+    const recorder = createDocumentRecorder(projectTarget, userId, idempotency);
+    const { resourceId } = await saveDocumentToStorageInTransaction(
+        async (tx): Promise<Uint8Array> => {
+            await recorder.bindProject(tx);
+            const finalContractNumber = autoContractType
+                ? await getNextContractNumber(autoContractType, tx)
+                : contractnumber;
 
-    const completion = createDocumentRecordCompletion(
-        idempotency,
-        projectResolution.project,
-    );
+            doc.render({
+                ...processedData,
+                contractnumber: finalContractNumber || "",
+            });
 
-    // Save document + create database record (with cleanup on DB failure)
-    const { resourceId } = await withDocumentProjectCompensation(
-        projectResolution,
-        userId,
-        () =>
-            saveDocumentToStorageInTransaction(
-                async (tx): Promise<Uint8Array> => {
-                    const finalContractNumber = autoContractType
-                        ? await getNextContractNumber(autoContractType, tx)
-                        : contractnumber;
-
-                    doc.render({
-                        ...processedData,
-                        contractnumber: finalContractNumber || "",
-                    });
-
-                    return doc.getZip().generate({
-                        type: "uint8array",
-                        compression: "DEFLATE",
-                    });
-                },
+            return doc.getZip().generate({
+                type: "uint8array",
+                compression: "DEFLATE",
+            });
+        },
+        fileName,
+        "docx",
+        (storagePath, tx, outputBuffer) =>
+            recorder.record(tx, {
                 fileName,
-                "docx",
-                async (
-                    storagePath: string,
-                    tx,
-                    outputBuffer: Uint8Array,
-                ): Promise<number> => {
-                    const savedFile = await createUserFileRecord({
-                        userId,
-                        projectId: projectResolution.project.id,
-                        originalFileName: fileName,
-                        storagePath,
-                        fileSize: outputBuffer.byteLength,
-                        extension: "docx",
-                        transaction: tx,
-                    });
-                    return savedFile.id;
-                },
-                completion,
-            ),
+                storagePath,
+                fileSize: outputBuffer.byteLength,
+                extension: "docx",
+            }),
+        recorder.completion,
     );
 
-    if (resourceId === null) {
-        throw new Error("DOCUMENT_RESOURCE_ID_REQUIRED");
-    }
-
-    return buildSuccessResponse(resourceId, projectResolution.project);
+    return recorder.respond(resourceId);
 }

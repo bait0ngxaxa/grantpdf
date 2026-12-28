@@ -1,0 +1,423 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import ExcelJS from "exceljs";
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
+import { prisma } from "@/lib/server/db";
+import { getCurrentBuddhistYear } from "@/lib/document/handlers/contractNumber";
+import { STORAGE_QUOTA } from "@/lib/shared/constants";
+import { createDocumentRequestHash } from "@/lib/services/documentRequestFingerprint";
+import { PUT } from "@/app/api/(user)/projects/[id]/route";
+import { POST as createProjectRoute } from "@/app/api/(user)/projects/route";
+import { POST as generateRoute } from "@/app/api/(document)/generate/[type]/route";
+import { testDatabase } from "./target";
+
+testDatabase(process.env);
+
+const session = vi.hoisted(() => ({ userId: 0 }));
+vi.mock("@/lib/server/auth/session", () => ({
+    auth: async () => ({ user: { id: String(session.userId), email: "fixture@example.invalid" } }),
+}));
+vi.mock("@/lib/server/rate-limit/rateLimit", () => ({
+    applyRateLimit: async () => ({ success: true, headers: {} }),
+}));
+const root = await mkdtemp(join(tmpdir(), "grant-documents-"));
+vi.mock("@/lib/server/storage", () => ({
+    ensureStorageDir: (type: string) => mkdir(join(root, type), { recursive: true }),
+    getStoragePath: (type: string, name: string) => join(root, type, name),
+    getRelativeStoragePath: (type: string, name: string) => `storage/${type}/${name}`,
+    getFullPathFromStoragePath: (path: string) => resolve(root, path.replace(/^storage\//, "")),
+}));
+
+const TYPES = ["tor", "approval", "contract", "formproject", "summary"] as const;
+type DocumentType = (typeof TYPES)[number];
+type Fields = Record<string, string>;
+const workbookWriter: Pick<ExcelJS.Xlsx, "writeBuffer"> = Object.getPrototypeOf(new ExcelJS.Workbook().xlsx);
+const writeBuffer = workbookWriter.writeBuffer;
+
+const users: number[] = [];
+const programs: number[] = [];
+let programId = 0;
+let owner = 0;
+let counters: { id: number; currentNumber: number }[] = [];
+
+beforeEach(async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    counters = await prisma.contractCounter.findMany({ select: { id: true, currentNumber: true } });
+    programId = await program();
+    owner = await user();
+    session.userId = owner;
+});
+afterEach(async () => {
+    vi.restoreAllMocks();
+    await prisma.notificationEvent.deleteMany({ where: { actorUserId: { in: users } } });
+    await prisma.user.deleteMany({ where: { id: { in: users.splice(0) } } });
+    await prisma.program.deleteMany({ where: { id: { in: programs.splice(0) } } });
+    // Migrations seed current-year counters that other suites read.
+    await prisma.contractCounter.deleteMany({ where: { id: { notIn: counters.map(({ id }) => id) } } });
+    for (const { id, currentNumber } of counters) {
+        await prisma.contractCounter.update({ where: { id }, data: { currentNumber } });
+    }
+    await rm(join(root, "documents"), { recursive: true, force: true });
+    await rm(join(root, "tmp"), { recursive: true, force: true });
+});
+afterAll(async () => {
+    await prisma.$disconnect();
+    await rm(root, { recursive: true, force: true });
+});
+
+async function user(): Promise<number> {
+    const { id } = await prisma.user.create({
+        data: { name: "fixture", email: `${randomUUID()}@example.invalid`, password: "disabled" },
+    });
+    users.push(id);
+    return id;
+}
+async function program(isActive = true): Promise<number> {
+    const { id } = await prisma.program.create({ data: { name: randomUUID(), isActive } });
+    programs.push(id);
+    return id;
+}
+function project(name: string, data: { userId?: number; programId?: number | null; deletedAt?: Date } = {}) {
+    return prisma.project.create({ data: { userId: owner, programId, name, ...data } });
+}
+async function share(projectId: number, member: number): Promise<void> {
+    await prisma.project.update({ where: { id: projectId }, data: { allowCoOwners: true } });
+    await prisma.projectCoOwner.create({ data: { projectId, coOwnerUserId: member } });
+}
+
+const TEXT: Record<DocumentType, string[]> = {
+    tor: ["owner", "address", "timeline", "contractnumber", "topic1", "objective1", "target", "zone", "plan", "projectmanage", "partner", "date"],
+    approval: ["head", "date", "topicdetail", "todetail", "detail", "name", "depart", "coor", "accept"],
+    contract: ["projectOffer", "projectCo", "owner", "acceptNum", "projectCode", "timelineMonth", "timelineText", "section", "date", "name", "address", "citizenexpire", "witness"],
+    formproject: ["person", "address", "timeline", "rationale", "objective", "goal", "target", "product", "scope", "result", "author"],
+    summary: ["contractNumber", "organize", "projectOwner", "projectReview", "coordinator", "projectCode", "projectActivity", "projectNhf", "projectCo", "month", "timeline", "funds"],
+};
+function form(type: DocumentType, fields: Fields): FormData {
+    const values: Fields = {
+        ...Object.fromEntries(TEXT[type].map((key) => [key, "ข้อมูลทดสอบ"])),
+        fileName: "เอกสารทดสอบ",
+        email: "fixture@example.invalid",
+        tel: "0812345678",
+        cost: "1000",
+        ...(type === "contract" ? { contractnumber: "ABS", citizenid: "1234567890123" } : {}),
+        ...(type === "summary" ? { sec1: "100,000", sec2: "150000", sec3: "50000", sum: " 300,000 " } : {}),
+        activities: "[]",
+        attachments: "[]",
+        attachmentFileIds: "[]",
+        ...fields,
+    };
+    const data = new FormData();
+    for (const [key, value] of Object.entries(values)) data.set(key, value);
+    return data;
+}
+async function generate(type: DocumentType, fields: Fields, key: string = randomUUID()) {
+    const response = await generateRoute(
+        new Request(`http://localhost/api/generate/${type}`, {
+            method: "POST",
+            headers: { "idempotency-key": key },
+            body: form(type, fields),
+        }),
+        { params: Promise.resolve({ type }) },
+    );
+    const text = await response.text();
+    return { status: response.status, text, headers: response.headers };
+}
+
+async function files(): Promise<string[]> {
+    const lists = await Promise.all(["documents", "tmp"].map((type) => readdir(join(root, type)).catch(() => [])));
+    return lists.flat();
+}
+async function state() {
+    const [projects, stored, account, completed, contracts, notifications] = await Promise.all([
+        prisma.project.findMany({ where: { userId: { in: users } }, orderBy: { id: "asc" } }),
+        prisma.userFile.count({ where: { userId: { in: users } } }),
+        prisma.user.findMany({ where: { id: { in: users } }, orderBy: { id: "asc" }, select: { storageUsedBytes: true } }),
+        prisma.documentIdempotency.count({ where: { userId: { in: users }, status: "completed" } }),
+        prisma.contractCounter.findMany({ where: { contractType: "ABS", buddhistYear: getCurrentBuddhistYear() }, select: { currentNumber: true } }),
+        prisma.notificationEvent.count({ where: { actorUserId: { in: users } } }),
+    ]);
+    return { projects, stored, account, completed, contracts, notifications, files: await files() };
+}
+async function expectRejectedWithoutChange(status: number, run: () => ReturnType<typeof generate>) {
+    const before = await state();
+    const result = await run();
+    expect(result.status, result.text).toBe(status);
+    expect(await state()).toEqual(before);
+    return result;
+}
+/** Runs a change after validation and rendering but before persistence. */
+function beforePersistence(change: () => Promise<unknown>): void {
+    vi.spyOn(workbookWriter, "writeBuffer").mockImplementation(async function (this: ExcelJS.Xlsx, options) {
+        const output = await writeBuffer.call(this, options);
+        await change();
+        return output;
+    });
+}
+
+async function put(id: number, name: string) {
+    const { NextRequest } = await import("next/server");
+    return PUT(
+        new NextRequest(`http://localhost/api/projects/${id}`, {
+            method: "PUT",
+            body: JSON.stringify({ name, description: "รายละเอียดใหม่" }),
+        }),
+        { params: Promise.resolve({ id: String(id) }) },
+    );
+}
+const audits = (id: number, action: string) =>
+    prisma.auditLog.count({ where: { targetType: "project", targetId: String(id), action, outcome: "success" } });
+
+it.each([[[]], [[big("0")]], [[big("2048")]], [[big("9007199254740993"), big("0")]]])(
+    "returns valid JSON after updating a project with file sizes %s",
+    async (sizes) => {
+        const { id } = await project("เดิม");
+        for (const [index, fileSize] of [...sizes, big("5")].entries()) {
+            await prisma.userFile.create({
+                data: {
+                    userId: owner, projectId: id, fileSize, originalFileName: "a.pdf", fileExtension: "pdf",
+                    storagePath: `storage/documents/${randomUUID()}`,
+                    deletionStatus: index === sizes.length ? "deleting" : "active",
+                },
+            });
+        }
+        const response = await put(id, " โครงการป่าน้ำ ");
+        expect(response.status).toBe(200);
+        const body: unknown = await response.json();
+        const row = await prisma.project.findUniqueOrThrow({ where: { id } });
+        expect(body).toEqual({
+            id: String(id), name: "โครงการป่าน้ำ", description: "รายละเอียดใหม่", status: "กำลังดำเนินการ",
+            statusNote: null, allowCoOwners: false, programId, userId: owner,
+            created_at: row.created_at.toISOString(), updated_at: row.updated_at?.toISOString(),
+            _count: { files: sizes.length },
+        });
+        expect(row).toMatchObject({ name: "โครงการป่าน้ำ", description: "รายละเอียดใหม่", deletedAt: null });
+        expect(await audits(id, "PROJECT_UPDATE")).toBe(1);
+    },
+);
+function big(value: string): bigint {
+    return BigInt(value);
+}
+
+it("creates a project with a safe body and one audit record", async () => {
+    const response = await createProjectRoute(
+        new Request("http://localhost/api/projects", {
+            method: "POST",
+            body: JSON.stringify({ name: "โครงการใหม่", programId }),
+        }),
+    );
+    expect(response.status).toBe(200);
+    const body: { id: string } = await response.json();
+    expect(body).toMatchObject({ name: "โครงการใหม่", programId, _count: { files: 0 } });
+    expect(Object.keys(body)).not.toEqual(expect.arrayContaining(["files"]));
+    expect(Object.keys(body)).not.toEqual(expect.arrayContaining(["deletedAt"]));
+    expect(await audits(Number(body.id), "PROJECT_CREATE")).toBe(1);
+});
+
+it("rejects name conflicts and strangers without an audit record", async () => {
+    const { id } = await project("ก");
+    await project("ข");
+    expect((await put(id, "ข")).status).toBe(409);
+    session.userId = await user();
+    expect((await put(id, "ค")).status).toBe(404);
+    expect((await prisma.project.findUniqueOrThrow({ where: { id } })).name).toBe("ก");
+    expect(await audits(id, "PROJECT_UPDATE")).toBe(0);
+});
+
+it("writes the validated amounts into the workbook and replays without a second file", async () => {
+    const key = randomUUID();
+    const fields = { projectName: "โครงการ $& ใหม่", programId: String(programId), sec1: "0.10", sec2: "0.20", sec3: "1,000", sum: "1000.30" };
+    const first = await generate("summary", fields, key);
+    expect(first.status, first.text).toBe(200);
+    const [name] = await files();
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.readFile(join(root, "documents", name));
+    const sheet = workbook.getWorksheet(1);
+    expect(["J9", "M16", "M17", "M18", "M21"].map((cell) => sheet?.getCell(cell).value)).toEqual([
+        "โครงการ $& ใหม่", "0.10", "0.20", "1,000", "1,000.30",
+    ]);
+    expect(sheet?.getCell("M21").numFmt).toContain("#,##0.00");
+    expect(sheet?.getCell("Z21").formula).toBe("BAHTTEXT(M21)");
+    const before = await state();
+    expect(before).toMatchObject({ stored: 1, completed: 1 });
+    expect(before.projects).toHaveLength(1);
+    const replay = await generate("summary", fields, key);
+    expect(replay.headers.get("Idempotent-Replayed")).toBe("true");
+    expect(JSON.parse(replay.text)).toEqual(JSON.parse(first.text));
+    expect(await state()).toEqual(before);
+});
+
+it.each(["350000", "300000.01", "-300000", "3e5", "300,00"])("rejects total %s without side effects", async (sum) => {
+    const result = await expectRejectedWithoutChange(400, () =>
+        generate("summary", { projectName: "ใหม่", programId: String(programId), sum }),
+    );
+    expect(result.text).toContain("รวม");
+});
+
+it("still replays a request completed before the stricter amount rules", async () => {
+    const fields = { projectName: "เก่า", programId: String(programId), sum: "1" };
+    const idempotencyKey = randomUUID();
+    await prisma.documentIdempotency.create({
+        data: {
+            userId: owner, documentType: "summary", idempotencyKey, status: "completed", responseStatus: 200,
+            requestHash: await createDocumentRequestHash(form("summary", fields)),
+            responseBody: { success: true, fileId: "77" },
+        },
+    });
+    const result = await expectRejectedWithoutChange(200, () => generate("summary", fields, idempotencyKey));
+    expect(JSON.parse(result.text)).toEqual({ success: true, fileId: "77" });
+});
+
+it.each(TYPES)("enforces the selected project identity for %s", async (type) => {
+    const { id } = await project("โครงการเอ");
+    const projectId = String(id);
+    const projectName = "โครงการเอ";
+    const other = String(await program());
+    for (const [status, fields] of [
+        [409, { projectId, projectName: "โครงการบี" }],
+        [409, { projectId, projectName, programId: other }],
+        [400, { projectId, projectName, programId: "abc" }],
+        [400, { projectId, projectName, programId: "1e1" }],
+        [400, { projectId: "9999999999", projectName }],
+        [409, { projectName, programId: other }],
+        [400, { projectName: "ใหม่" }],
+    ] as const) {
+        await expectRejectedWithoutChange(status, () => generate(type, fields));
+    }
+    const accepted: Fields[] = [
+        { projectId, projectName },
+        { projectId, projectName: ` ${projectName} `, programId: String(programId) },
+        { projectName, programId: String(programId) },
+    ];
+    for (const fields of accepted) {
+        const result = await generate(type, fields);
+        expect(result.status, result.text).toBe(200);
+        expect(JSON.parse(result.text).project).toMatchObject({ id: projectId, name: projectName });
+    }
+    expect((await state()).projects).toHaveLength(1);
+});
+
+it("accepts the approval form, whose project name field mirrors the file name", async () => {
+    const { id } = await project("โครงการเอ");
+    const result = await generate("approval", { projectId: String(id), projectName: "หนังสือ", fileName: "หนังสือ" });
+    expect(result.status, result.text).toBe(200);
+});
+
+it("allows co-owners, refuses strangers and never guesses between shared names", async () => {
+    const member = await user();
+    const { id } = await project("ชื่อร่วม");
+    await share(id, member);
+    session.userId = member;
+    await expectRejectedWithoutChange(409, () => generate("summary", { projectName: "ชื่อร่วม", programId: String(programId) }));
+    const fields = { projectId: String(id), projectName: "ชื่อร่วม" };
+    expect((await generate("summary", fields)).status).toBe(200);
+    session.userId = await user();
+    await expectRejectedWithoutChange(400, () => generate("summary", fields));
+});
+
+it("restores only an archived project of the same program and refuses unassigned ones", async () => {
+    const deletedAt = new Date("2026-01-01T00:00:00Z");
+    const { id } = await project("เก็บถาวร", { deletedAt });
+    await project("ไม่มีโครงการหลัก", { deletedAt, programId: null });
+    const projectName = "เก็บถาวร";
+    await expectRejectedWithoutChange(400, () => generate("summary", { projectId: String(id), projectName }));
+    await expectRejectedWithoutChange(409, async () => generate("summary", { projectName, programId: String(await program()) }));
+    await expectRejectedWithoutChange(400, () => generate("summary", { projectName: "ไม่มีโครงการหลัก", programId: String(programId) }));
+    expect((await generate("summary", { projectName, programId: String(programId) })).status).toBe(200);
+    expect(await prisma.project.findUniqueOrThrow({ where: { id } })).toMatchObject({ deletedAt: null, programId });
+});
+
+it("does not merge Thai names that only the database collation considers equal", async () => {
+    await project("โครงการป่า");
+    expect(await prisma.project.count({ where: { userId: owner, name: "โครงการป้า" } })).toBe(1);
+    await expectRejectedWithoutChange(409, () => generate("tor", { projectName: "โครงการป้า", programId: String(programId) }));
+});
+
+it("requires an active program for new projects but keeps existing projects usable", async () => {
+    const inactive = await program(false);
+    await expectRejectedWithoutChange(400, () => generate("summary", { projectName: "ใหม่", programId: String(inactive) }));
+    const { id } = await project("เดิม", { programId: inactive });
+    expect((await generate("summary", { projectId: String(id), projectName: "เดิม" })).status).toBe(200);
+});
+
+const failures: Record<string, () => void | Promise<unknown>> = {
+    workbook: () => { vi.spyOn(workbookWriter, "writeBuffer").mockRejectedValue(new Error("WRITE_FAILED")); },
+    quota: () => prisma.user.update({ where: { id: owner }, data: { storageUsedBytes: STORAGE_QUOTA.MAX_BYTES } }),
+    completion: () => beforePersistence(() => prisma.documentIdempotency.updateMany({ where: { userId: owner }, data: { leaseToken: "stolen" } })),
+};
+it.each(Object.keys(failures).flatMap((kind) => ["new", "archived", "existing"].map((origin) => [kind, origin])))(
+    "leaves nothing behind when %s fails for a %s project",
+    async (kind, origin) => {
+        if (origin !== "new") await project("เป้าหมาย", origin === "archived" ? { deletedAt: new Date("2026-01-01T00:00:00Z") } : {});
+        await failures[kind]();
+        await expectRejectedWithoutChange(500, () => generate("summary", { projectName: "เป้าหมาย", programId: String(programId) }));
+    },
+);
+
+it.each(["rename", "program", "archive", "revoke"])("rejects a stale document after a concurrent %s", async (kind) => {
+    const { id } = await project("เดิม");
+    const member = await user();
+    await share(id, member);
+    session.userId = member;
+    const other = await program();
+    const where = { id };
+    const changes: Record<string, () => Promise<unknown>> = {
+        rename: () => prisma.project.update({ where, data: { name: "เปลี่ยนแล้ว" } }),
+        program: () => prisma.project.update({ where, data: { programId: other } }),
+        archive: () => prisma.project.update({ where, data: { deletedAt: new Date() } }),
+        revoke: () => prisma.projectCoOwner.deleteMany({ where: { projectId: id } }),
+    };
+    beforePersistence(changes[kind]);
+    const result = await generate("summary", { projectId: String(id), projectName: "เดิม" });
+    expect(result.status, result.text).toBe(409);
+    expect(await state()).toMatchObject({ stored: 0, completed: 0, files: [], account: [{ storageUsedBytes: big("0") }, { storageUsedBytes: big("0") }] });
+});
+
+it("creates one project for concurrent requests", async () => {
+    const fields = { projectName: "พร้อมกัน", programId: String(programId) };
+    const results = await Promise.all([
+        generate("summary", fields), generate("contract", fields), generate("tor", fields),
+    ]);
+    expect(results.map((result) => result.status)).toEqual([200, 200, 200]);
+    expect(await state()).toMatchObject({ projects: [{ name: "พร้อมกัน", deletedAt: null }], contracts: [{ currentNumber: 2 }] });
+});
+
+it("keeps a project that another request adopted when the first request fails", async () => {
+    const fields = { projectName: "รับช่วง", programId: String(programId) };
+    let adopted = 0;
+    beforePersistence(async () => {
+        vi.mocked(workbookWriter.writeBuffer).mockImplementation(writeBuffer);
+        adopted = (await generate("tor", fields)).status;
+        await prisma.documentIdempotency.updateMany({ where: { userId: owner, documentType: "summary" }, data: { leaseToken: "stolen" } });
+    });
+    expect((await generate("summary", fields)).status).toBe(500);
+    expect(adopted).toBe(200);
+    expect(await state()).toMatchObject({ projects: [{ name: "รับช่วง", deletedAt: null }], stored: 1, completed: 1 });
+    expect(await files()).toHaveLength(1);
+});
+
+it("lets only one program win a concurrent race for the same new name", async () => {
+    const other = await program();
+    const results = await Promise.all(
+        [programId, other].map((id) => generate("summary", { projectName: "ชิงกัน", programId: String(id) })),
+    );
+    expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+    expect(await state()).toMatchObject({ projects: [{ name: "ชิงกัน" }], stored: 1, completed: 1 });
+});
+
+it("keeps committed data when the commit outcome is unknown, then replays it", async () => {
+    const run = prisma.$transaction.bind(prisma);
+    vi.spyOn(prisma, "$transaction").mockImplementationOnce(async (operation: Parameters<typeof run>[0]) => {
+        await run(operation);
+        throw new Error("CONNECTION_LOST");
+    });
+    const key = randomUUID();
+    const fields = { projectName: "ไม่ทราบผล", programId: String(programId) };
+    expect((await generate("summary", fields, key)).status).toBe(503);
+    const before = await state();
+    expect(before).toMatchObject({ projects: [{ name: "ไม่ทราบผล" }], stored: 1, completed: 1 });
+    expect(before.files).toHaveLength(1);
+    expect((await generate("summary", fields, key)).headers.get("Idempotent-Replayed")).toBe("true");
+    expect(await state()).toEqual(before);
+});

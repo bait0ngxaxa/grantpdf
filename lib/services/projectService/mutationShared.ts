@@ -1,9 +1,30 @@
 import { FILE_DELETION_STATUS } from "@/lib/shared/constants";
 import { prisma } from "@/lib/server/db";
 import type { AdminProject } from "@/type/models";
-import { Prisma, type Project } from "@prisma/client";
+import { Prisma } from "@prisma/client";
+import type { ProjectMutationResult } from "./types";
 
-type ProjectWithFiles = Project & { files: unknown[]; _count: { files: number } };
+export const PROJECT_MUTATION_SELECT = {
+    id: true,
+    name: true,
+    description: true,
+    status: true,
+    statusNote: true,
+    allowCoOwners: true,
+    programId: true,
+    created_at: true,
+    updated_at: true,
+    userId: true,
+    _count: {
+        select: {
+            files: { where: { deletionStatus: FILE_DELETION_STATUS.ACTIVE } },
+        },
+    },
+} satisfies Prisma.ProjectSelect;
+
+type ProjectMutationRow = Prisma.ProjectGetPayload<{
+    select: typeof PROJECT_MUTATION_SELECT;
+}>;
 
 export function getProjectDashboardUserIds(project: {
     userId: number;
@@ -22,12 +43,21 @@ export function isUniqueConstraintError(error: unknown): boolean {
     );
 }
 
-export function toProjectWithStringId(
-    project: ProjectWithFiles,
-): { id: string } & Omit<Project, "id"> {
+export function toProjectMutationResult(
+    project: ProjectMutationRow,
+): ProjectMutationResult {
     return {
-        ...project,
         id: project.id.toString(),
+        name: project.name,
+        description: project.description,
+        status: project.status,
+        statusNote: project.statusNote,
+        allowCoOwners: project.allowCoOwners,
+        programId: project.programId,
+        created_at: project.created_at.toISOString(),
+        updated_at: project.updated_at?.toISOString() ?? null,
+        userId: project.userId,
+        _count: { files: project._count.files },
     };
 }
 
@@ -73,19 +103,5 @@ export async function findProjectForCreate(
     return prisma.project.findUnique({
         where: { userId_name: { userId, name } },
         select: { id: true, programId: true, deletedAt: true },
-    });
-}
-
-export async function getProjectForCreate(
-    id: number,
-): Promise<ProjectWithFiles> {
-    return prisma.project.findUniqueOrThrow({
-        where: { id },
-        include: {
-            files: { where: { deletionStatus: FILE_DELETION_STATUS.ACTIVE } },
-            _count: {
-                select: { files: true },
-            },
-        },
     });
 }

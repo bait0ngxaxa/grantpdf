@@ -4,48 +4,33 @@ import path from "path";
 import fs from "fs";
 import ExcelJS from "exceljs";
 import {
-    findOrCreateProject,
-    readProgramIdFromForm,
-    isProjectError,
-    createUserFileRecord,
     saveDocumentToStorage,
-    buildSuccessResponse,
-    createDocumentRecordCompletion,
-    withDocumentProjectCompensation,
+    resolveDocumentProjectFromForm,
+    createDocumentRecorder,
 } from "@/lib/document";
-import { formatNumericWithCommas } from "@/lib/shared/utils";
+import { summarySchema } from "@/lib/validation/schemas";
 
 export async function handleSummaryGeneration(
     formData: FormData,
     userId: number,
     idempotency?: DocumentIdempotencyContext,
 ): Promise<Response> {
-    // Extract form fields
-    const fileName = formData.get("fileName") as string;
-    const projectName = formData.get("projectName") as string;
-    const contractNumber = formData.get("contractNumber") as string;
-    const organize = formData.get("organize") as string;
-    const projectOwner = formData.get("projectOwner") as string;
-    const projectReview = formData.get("projectReview") as string;
-    const coordinator = formData.get("coordinator") as string;
-    const projectCode = formData.get("projectCode") as string;
-    const projectActivity = formData.get("projectActivity") as string;
-    const projectNhf = formData.get("projectNhf") as string;
-    const projectCo = formData.get("projectCo") as string;
-    const month = formData.get("month") as string;
-    const timeline = formData.get("timeline") as string;
-    const sec1 = formData.get("sec1") as string;
-    const sec2 = formData.get("sec2") as string;
-    const sec3 = formData.get("sec3") as string;
-    const sum = formData.get("sum") as string;
-    const funds = formData.get("funds") as string;
-
-    if (!projectName) {
+    // Everything below uses the validated values, never the raw form.
+    const parsed = summarySchema.safeParse(Object.fromEntries(formData));
+    if (!parsed.success) {
         return NextResponse.json(
-            { error: "กรุณาระบุชื่อโครงการ" },
+            { error: parsed.error.issues[0]?.message ?? "ข้อมูลไม่ถูกต้อง" },
             { status: 400 },
         );
     }
+    const data = parsed.data;
+    const { fileName } = data;
+
+    const projectTarget = await resolveDocumentProjectFromForm(formData, {
+        userId,
+        projectName: data.projectName,
+        documentTypeDescription: "สร้างจากแบบสรุปโครงการ",
+    });
 
     // Load Excel template
     const templatePath = path.join(process.cwd(), "public", "summary.xlsx");
@@ -77,23 +62,23 @@ export async function handleSummaryGeneration(
     });
 
     const templateData: Record<string, string | number> = {
-        projectName: projectName || "",
-        contractNumber: contractNumber || "",
-        organize: organize || "",
-        projectOwner: projectOwner || "",
-        projectReview: projectReview || "",
-        coordinator: coordinator || "",
-        projectCode: projectCode || "",
-        projectActivity: projectActivity || "",
-        projectNhf: projectNhf || "",
-        projectCo: projectCo || "",
-        month: month || "",
-        timeline: timeline || "",
-        sec1: formatNumericWithCommas(sec1 || ""),
-        sec2: formatNumericWithCommas(sec2 || ""),
-        sec3: formatNumericWithCommas(sec3 || ""),
-        sum: formatNumericWithCommas(sum || ""),
-        funds: funds || "",
+        projectName: projectTarget.name,
+        contractNumber: data.contractNumber,
+        organize: data.organize,
+        projectOwner: data.projectOwner,
+        projectReview: data.projectReview,
+        coordinator: data.coordinator,
+        projectCode: data.projectCode,
+        projectActivity: data.projectActivity,
+        projectNhf: data.projectNhf,
+        projectCo: data.projectCo,
+        month: data.month,
+        timeline: data.timeline,
+        sec1: data.sec1,
+        sec2: data.sec2,
+        sec3: data.sec3,
+        sum: data.sum,
+        funds: data.funds,
         currentDate: currentDate,
         currentYear: new Date().getFullYear() + 543,
     };
@@ -113,7 +98,10 @@ export async function handleSummaryGeneration(
                 /[.*+?^${}()|[\]\\]/g,
                 "\\$&",
             );
-            result = result.replace(new RegExp(escapedPlaceholder, "g"), value);
+            result = result.replace(
+                new RegExp(escapedPlaceholder, "g"),
+                () => value,
+            );
         });
 
         return result;
@@ -151,55 +139,24 @@ export async function handleSummaryGeneration(
         });
     });
 
-    // Find or create project
-    const projectResolution = await findOrCreateProject(
-        userId,
-        projectName,
-        formData.get("projectId") as string | null,
-        readProgramIdFromForm(formData),
-        "สร้างจากแบบสรุปโครงการ",
-    );
-    if (isProjectError(projectResolution)) {
-        return projectResolution;
-    }
+    // Generate output before any project change is possible.
+    const outputBuffer = Buffer.from(await workbook.xlsx.writeBuffer());
 
-    const completion = createDocumentRecordCompletion(
-        idempotency,
-        projectResolution.project,
-    );
-
-    // Generate output
-    const buffer = await workbook.xlsx.writeBuffer();
-    const outputBuffer = Buffer.from(buffer);
-
-    // Save document + create database record (with cleanup on DB failure)
-    const { resourceId } = await withDocumentProjectCompensation(
-        projectResolution,
-        userId,
-        () =>
-            saveDocumentToStorage(
-                outputBuffer,
+    // Project changes, file record and completion commit or roll back together.
+    const recorder = createDocumentRecorder(projectTarget, userId, idempotency);
+    const { resourceId } = await saveDocumentToStorage(
+        outputBuffer,
+        fileName,
+        "xlsx",
+        (storagePath, tx) =>
+            recorder.record(tx, {
                 fileName,
-                "xlsx",
-                async (storagePath: string, tx): Promise<number> => {
-                    const savedFile = await createUserFileRecord({
-                        userId,
-                        projectId: projectResolution.project.id,
-                        originalFileName: fileName,
-                        storagePath,
-                        fileSize: outputBuffer.byteLength,
-                        extension: "xlsx",
-                        transaction: tx,
-                    });
-                    return savedFile.id;
-                },
-                completion,
-            ),
+                storagePath,
+                fileSize: outputBuffer.byteLength,
+                extension: "xlsx",
+            }),
+        recorder.completion,
     );
 
-    if (resourceId === null) {
-        throw new Error("DOCUMENT_RESOURCE_ID_REQUIRED");
-    }
-
-    return buildSuccessResponse(resourceId, projectResolution.project);
+    return recorder.respond(resourceId);
 }

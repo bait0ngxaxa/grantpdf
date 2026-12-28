@@ -4,13 +4,8 @@ import {
     loadTemplate,
     createDocxRenderer,
     saveDocumentToStorage,
-    findOrCreateProject,
-    readProgramIdFromForm,
-    isProjectError,
-    createUserFileRecord,
-    buildSuccessResponse,
-    createDocumentRecordCompletion,
-    withDocumentProjectCompensation,
+    resolveDocumentProjectFromForm,
+    createDocumentRecorder,
 } from "@/lib/document";
 import { fixThaiDistributed, normalizeRichEditorText } from "../fixThaiwordUtils";
 import { formatNumericWithCommas } from "@/lib/shared/utils";
@@ -46,6 +41,12 @@ export async function handleFormProjectGeneration(
         );
     }
 
+    const projectTarget = await resolveDocumentProjectFromForm(formData, {
+        userId,
+        projectName,
+        documentTypeDescription: "สร้างจากแบบฟอร์มข้อเสนอโครงการ",
+    });
+
     // Load template
     const templateBuffer = await loadTemplate("formproject.docx");
 
@@ -65,7 +66,7 @@ export async function handleFormProjectGeneration(
 
     // Prepare data for template
     const processedData = {
-        projectName: fixThaiDistributed(projectName || ""),
+        projectName: fixThaiDistributed(projectTarget.name),
         person: fixThaiDistributed(person || ""),
         address: fixThaiDistributed(address || ""),
         email: email || "",
@@ -96,51 +97,21 @@ export async function handleFormProjectGeneration(
         compression: "DEFLATE",
     });
 
-    // Find or create project
-    const projectResolution = await findOrCreateProject(
-        userId,
-        projectName,
-        formData.get("projectId") as string | null,
-        readProgramIdFromForm(formData),
-        "สร้างจากแบบฟอร์มข้อเสนอโครงการ",
-    );
-    if (isProjectError(projectResolution)) {
-        return projectResolution;
-    }
-
-    const completion = createDocumentRecordCompletion(
-        idempotency,
-        projectResolution.project,
-    );
-
-    // Save document + create database record (with cleanup on DB failure)
-    const { resourceId } = await withDocumentProjectCompensation(
-        projectResolution,
-        userId,
-        () =>
-            saveDocumentToStorage(
-                outputBuffer,
+    // Project changes, file record and completion commit or roll back together.
+    const recorder = createDocumentRecorder(projectTarget, userId, idempotency);
+    const { resourceId } = await saveDocumentToStorage(
+        outputBuffer,
+        fileName,
+        "docx",
+        (storagePath, tx) =>
+            recorder.record(tx, {
                 fileName,
-                "docx",
-                async (storagePath: string, tx): Promise<number> => {
-                    const savedFile = await createUserFileRecord({
-                        userId,
-                        projectId: projectResolution.project.id,
-                        originalFileName: fileName,
-                        storagePath,
-                        fileSize: outputBuffer.byteLength,
-                        extension: "docx",
-                        transaction: tx,
-                    });
-                    return savedFile.id;
-                },
-                completion,
-            ),
+                storagePath,
+                fileSize: outputBuffer.byteLength,
+                extension: "docx",
+            }),
+        recorder.completion,
     );
 
-    if (resourceId === null) {
-        throw new Error("DOCUMENT_RESOURCE_ID_REQUIRED");
-    }
-
-    return buildSuccessResponse(resourceId, projectResolution.project);
+    return recorder.respond(resourceId);
 }

@@ -3,7 +3,20 @@ import type { RawFile } from "@/lib/domain/files/types";
 
 export type { RawAttachment, RawFile } from "@/lib/domain/files/types";
 
-export type ProjectResolutionOrigin = "existing" | "created" | "restored";
+/** JSON-safe project returned by user create and update mutations. */
+export interface ProjectMutationResult {
+    id: string;
+    name: string;
+    description: string | null;
+    status: string;
+    statusNote: string | null;
+    allowCoOwners: boolean;
+    programId: number | null;
+    created_at: string;
+    updated_at: string | null;
+    userId: number;
+    _count: { files: number };
+}
 
 export interface RawProject {
     id: bigint;

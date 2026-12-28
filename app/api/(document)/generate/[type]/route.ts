@@ -36,7 +36,7 @@ import {
     attachmentsJsonSchema,
     contractSchema,
     formProjectSchema,
-    summarySchema,
+    summaryRequestSchema,
     torSchema,
 } from "@/lib/validation/schemas";
 import {
@@ -50,6 +50,11 @@ import {
 } from "@/lib/api/responses";
 
 type DocumentType = "tor" | "approval" | "contract" | "formproject" | "summary";
+
+function getErrorCode(error: unknown): string {
+    if (error instanceof Error) return error.message;
+    return isPublicApiError(error) ? `HTTP_${error.status}` : "unknown_error";
+}
 
 function getTextField(formData: FormData, key: string): string {
     const raw = formData.get(key);
@@ -145,7 +150,7 @@ function validateDocumentPayload(
                 author: getTextField(formData, "author"),
             }),
         summary: () =>
-            summarySchema.safeParse({
+            summaryRequestSchema.safeParse({
                 fileName: getTextField(formData, "fileName"),
                 projectName: getTextField(formData, "projectName"),
                 contractNumber: getTextField(formData, "contractNumber"),
@@ -451,8 +456,7 @@ export async function POST(
             await failDocumentIdempotency({
                 recordId: idempotencyRecordId,
                 leaseToken: idempotencyLeaseToken,
-                errorMessage:
-                    error instanceof Error ? error.message : "unknown_error",
+                errorMessage: getErrorCode(error),
             }).catch(async (idempotencyError: unknown) => {
                 console.error(
                     "Failed to update document idempotency state:",
@@ -484,10 +488,7 @@ export async function POST(
                 targetType: "document",
                 details: {
                     documentType: auditType,
-                    error:
-                        error instanceof Error
-                            ? error.message
-                            : "unknown_error",
+                    error: getErrorCode(error),
                 },
             });
         }

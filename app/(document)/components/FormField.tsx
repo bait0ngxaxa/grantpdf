@@ -17,6 +17,7 @@ interface FormFieldProps {
     className?: string;
     error?: string;
     maxLength?: number;
+    step?: string;
     constrainToA4?: boolean;
 }
 
@@ -31,6 +32,7 @@ export function FormField({
     className = "",
     error,
     maxLength,
+    step,
 }: FormFieldProps): React.JSX.Element {
     const hasError = !!error;
     const shouldShowCounter = typeof maxLength === "number";
@@ -76,6 +78,7 @@ export function FormField({
                 onChange={onChange}
                 required={required}
                 maxLength={maxLength}
+                step={step}
             />
             {shouldShowCounter && (
                 <p className="mt-1 ml-1 text-right text-xs text-slate-500 dark:text-slate-400">
