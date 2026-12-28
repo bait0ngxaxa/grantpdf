@@ -15,9 +15,9 @@ import { testDatabase } from "./target";
 
 testDatabase(process.env);
 
-const session = vi.hoisted(() => ({ userId: 0 }));
+const session = vi.hoisted(() => ({ userId: 0, email: "fixture@example.invalid" }));
 vi.mock("@/lib/server/auth/session", () => ({
-    auth: async () => ({ user: { id: String(session.userId), email: "fixture@example.invalid" } }),
+    auth: async () => ({ user: { id: String(session.userId), email: session.email } }),
 }));
 vi.mock("@/lib/server/rate-limit/rateLimit", () => ({
     applyRateLimit: async () => ({ success: true, headers: {} }),
@@ -213,6 +213,19 @@ it("creates a project with a safe body and one audit record", async () => {
     expect(Object.keys(body)).not.toEqual(expect.arrayContaining(["files"]));
     expect(Object.keys(body)).not.toEqual(expect.arrayContaining(["deletedAt"]));
     expect(await audits(Number(body.id), "PROJECT_CREATE")).toBe(1);
+});
+
+it("rolls back the project update when its audit record cannot be stored", async () => {
+    const { id } = await project("เดิม");
+    const email = session.email;
+    session.email = "a".repeat(300);
+    try {
+        expect((await put(id, "ใหม่")).status).toBeGreaterThanOrEqual(400);
+    } finally {
+        session.email = email;
+    }
+    expect((await prisma.project.findUniqueOrThrow({ where: { id } })).name).toBe("เดิม");
+    expect(await audits(id, "PROJECT_UPDATE")).toBe(0);
 });
 
 it("rejects name conflicts and strangers without an audit record", async () => {
