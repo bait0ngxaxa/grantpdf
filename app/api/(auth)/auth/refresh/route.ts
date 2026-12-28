@@ -21,13 +21,14 @@ function buildUnauthorizedResponse(headers: Record<string, string>): NextRespons
     return response;
 }
 
-function isPrismaTransactionStartTimeout(error: unknown): boolean {
-    return (
-        typeof error === "object" &&
+/** The code alone is logged: query errors can include token hashes. */
+function getPrismaErrorCode(error: unknown): string {
+    return typeof error === "object" &&
         error !== null &&
         "code" in error &&
-        error.code === "P2028"
-    );
+        typeof error.code === "string"
+        ? error.code
+        : "UNKNOWN";
 }
 
 function buildRetryableRefreshResponse(
@@ -71,11 +72,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     try {
         result = await rotateRefreshSession(refreshToken, getClientIP(req));
     } catch (error) {
-        if (isPrismaTransactionStartTimeout(error)) {
-            return buildRetryableRefreshResponse(rateLimitResult.headers);
-        }
-
-        throw error;
+        // A failed query proves nothing about the session, so cookies are kept.
+        console.error("SESSION_REFRESH_FAILED", {
+            code: getPrismaErrorCode(error),
+        });
+        return buildRetryableRefreshResponse(rateLimitResult.headers);
     }
 
     if (result.status === "stale") {

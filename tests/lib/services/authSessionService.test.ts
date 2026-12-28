@@ -49,6 +49,7 @@ vi.mock("@/lib/server/db", () => {
             findUnique: vi.fn(),
             updateMany: vi.fn(),
         },
+        $queryRaw: vi.fn(),
         $transaction: vi.fn(
             async (callback: (tx: typeof prismaMock) => Promise<unknown>) =>
                 callback(prismaMock)
@@ -72,6 +73,15 @@ import {
 const mockedCreate = vi.mocked(prisma.authSession.create);
 const mockedFindUnique = vi.mocked(prisma.authSession.findUnique);
 const mockedUpdateMany = vi.mocked(prisma.authSession.updateMany);
+const mockedQueryRaw = vi.mocked(prisma.$queryRaw);
+
+/** Serves the lookup, then the locking reads of User and AuthSession in order. */
+function mockLockedSession(session: ReturnType<typeof createSession>): void {
+    mockedFindUnique.mockResolvedValue(session as never);
+    mockedQueryRaw
+        .mockResolvedValueOnce([session.user] as never)
+        .mockResolvedValueOnce([session] as never);
+}
 
 function createSession(overrides: Partial<{
     id: bigint;
@@ -118,7 +128,10 @@ function createSession(overrides: Partial<{
 
 describe("authSessionService", () => {
     beforeEach(() => {
-        vi.clearAllMocks();
+        vi.resetAllMocks();
+        vi.mocked(prisma.$transaction).mockImplementation(((
+            callback: (tx: typeof prisma) => Promise<unknown>,
+        ) => callback(prisma)) as never);
         vi.stubEnv("AUTH_ACCESS_TOKEN_SECRET", "test-secret-minimum-32-characters");
     });
 
@@ -161,7 +174,7 @@ describe("authSessionService", () => {
     });
 
     it("rotates valid refresh session", async () => {
-        mockedFindUnique.mockResolvedValue(createSession() as never);
+        mockLockedSession(createSession());
         mockedUpdateMany.mockResolvedValue({ count: 1 } as never);
         mockedCreate.mockResolvedValue(createSession({ id: BigInt(2) }) as never);
 
@@ -191,42 +204,28 @@ describe("authSessionService", () => {
         });
     });
 
-    it("treats concurrent rotation conflict as reuse", async () => {
-        mockedFindUnique.mockResolvedValue(createSession() as never);
+    it("rolls back when a locked session cannot be rotated", async () => {
+        mockLockedSession(createSession());
         mockedUpdateMany.mockResolvedValue({ count: 0 } as never);
 
-        const result = await rotateRefreshSession("refresh-token");
-
-        expect(result).toEqual({ status: "reused" });
-        expect(mockedCreate).not.toHaveBeenCalled();
-        expect(mockedUpdateMany).toHaveBeenLastCalledWith({
-            where: {
-                familyId: "family-1",
-                revokedAt: null,
-            },
-            data: {
-                revokedAt: expect.any(Date),
-            },
-        });
-    });
-
-    it("treats immediate concurrent rotation conflict as stale without revoking family", async () => {
-        mockedFindUnique
-            .mockResolvedValueOnce(createSession() as never)
-            .mockResolvedValueOnce(
-                {
-                    familyId: "family-1",
-                    revokedAt: null,
-                    rotatedAt: new Date(),
-                } as never
-            );
-        mockedUpdateMany.mockResolvedValue({ count: 0 } as never);
-
-        const result = await rotateRefreshSession("refresh-token");
-
-        expect(result).toEqual({ status: "stale" });
+        await expect(rotateRefreshSession("refresh-token")).rejects.toThrow(
+            "SESSION_ROTATION_STATE_CHANGED",
+        );
         expect(mockedCreate).not.toHaveBeenCalled();
         expect(mockedUpdateMany).toHaveBeenCalledOnce();
+    });
+
+    it("locks User before AuthSession and trusts the locked rows over the lookup", async () => {
+        mockLockedSession(createSession({ rotatedAt: new Date() }));
+        mockedFindUnique.mockResolvedValue(createSession() as never);
+
+        expect(await rotateRefreshSession("refresh-token")).toEqual({ status: "stale" });
+        const queries = mockedQueryRaw.mock.calls.map(([query]) =>
+            (query as unknown as string[]).join("?").replace(/\s+/g, " "),
+        );
+        expect(queries[0]).toMatch(/FROM User .* FOR SHARE/);
+        expect(queries[1]).toMatch(/FROM auth_sessions .* FOR UPDATE/);
+        expect(mockedUpdateMany).not.toHaveBeenCalled();
     });
 
     it("returns invalid when refresh token hash is unknown", async () => {
@@ -239,9 +238,7 @@ describe("authSessionService", () => {
     });
 
     it("revokes family when a rotated token is reused", async () => {
-        mockedFindUnique.mockResolvedValue(
-            createSession({ rotatedAt: new Date(Date.now() - 30_000) }) as never
-        );
+        mockLockedSession(createSession({ rotatedAt: new Date(Date.now() - 30_000) }));
 
         const result = await rotateRefreshSession("refresh-token");
 
@@ -258,9 +255,7 @@ describe("authSessionService", () => {
     });
 
     it("ignores recently rotated token reuse as stale", async () => {
-        mockedFindUnique.mockResolvedValue(
-            createSession({ rotatedAt: new Date() }) as never
-        );
+        mockLockedSession(createSession({ rotatedAt: new Date() }));
 
         const result = await rotateRefreshSession("refresh-token");
 
@@ -269,8 +264,7 @@ describe("authSessionService", () => {
     });
 
     it("revokes family when session version is stale", async () => {
-        mockedFindUnique.mockResolvedValue(
-            createSession({
+        mockLockedSession(createSession({
                 sessionVersion: 1,
                 user: {
                     id: 7,
@@ -278,8 +272,7 @@ describe("authSessionService", () => {
                     status: "active",
                     sessionVersion: 2,
                 },
-            }) as never
-        );
+            }));
 
         const result = await rotateRefreshSession("refresh-token");
 
@@ -311,14 +304,15 @@ describe("authSessionService", () => {
         });
     });
 
-    it("revokes current session by refresh token", async () => {
+    it("revokes the whole session family by refresh token", async () => {
+        mockedFindUnique.mockResolvedValue({ familyId: "family-1" } as never);
         mockedUpdateMany.mockResolvedValue({ count: 1 } as never);
 
         await revokeRefreshSession("refresh-token");
 
         expect(mockedUpdateMany).toHaveBeenCalledWith({
             where: {
-                refreshTokenHash: hashRefreshToken("refresh-token"),
+                familyId: "family-1",
                 revokedAt: null,
             },
             data: {

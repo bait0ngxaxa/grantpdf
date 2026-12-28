@@ -145,10 +145,13 @@ describe("refresh route", () => {
         expect(mockedRotateRefreshSession).not.toHaveBeenCalled();
     });
 
-    it("returns retryable 503 without clearing cookies when Prisma cannot start transaction", async () => {
-        mockedRotateRefreshSession.mockRejectedValue({
-            code: "P2028",
-        });
+    it.each([
+        ["transaction start timeout", { code: "P2028" }],
+        ["deadlock", { code: "P2034" }],
+        ["lost connection", new Error("token-hash-in-query")],
+    ])("returns retryable 503 without clearing cookies or logging details after a %s", async (_name, error) => {
+        const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        mockedRotateRefreshSession.mockRejectedValue(error);
 
         const response = await POST(
             buildRequest(`${SESSION.REFRESH_COOKIE_NAME}=refresh-token`) as never
@@ -156,6 +159,8 @@ describe("refresh route", () => {
         const body = await response.json();
 
         expect(response.status).toBe(503);
+        expect(JSON.stringify(log.mock.calls)).not.toContain("token-hash-in-query");
+        log.mockRestore();
         expect(body.error).toBe(
             "ไม่สามารถต่ออายุเซสชันได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง"
         );
