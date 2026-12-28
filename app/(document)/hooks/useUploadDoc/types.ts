@@ -1,4 +1,5 @@
 import { type ChangeEvent, type DragEvent } from "react";
+import type { OperationRecovery } from "@/components/OperationRecoveryNotice";
 import type { ProjectSummary } from "@/type";
 
 // =====================================================
@@ -26,6 +27,7 @@ export interface UseUploadDocReturn {
     handleDragOver: (event: DragEvent<HTMLDivElement>) => void;
     handleDrop: (event: DragEvent<HTMLDivElement>) => void;
     handleUpload: () => Promise<void>;
+    recovery: OperationRecovery;
     setSelectedFile: React.Dispatch<React.SetStateAction<File | null>>;
 }
 
@@ -60,9 +62,11 @@ export interface FileHandlersProps {
 }
 
 export interface FileUploadProps {
+    userId: string;
     selectedFile: File | null;
     selectedProjectId: string | null;
     fileInputRef: React.RefObject<HTMLInputElement | null>;
+    isUploading: boolean;
     setIsUploading: React.Dispatch<React.SetStateAction<boolean>>;
     setUploadMessage: React.Dispatch<React.SetStateAction<string>>;
     setUploadSuccess: React.Dispatch<React.SetStateAction<boolean>>;

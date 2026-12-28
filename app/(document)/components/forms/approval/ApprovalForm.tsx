@@ -73,12 +73,14 @@ export function ApprovalForm(): React.JSX.Element {
         handleAttachmentFilesChange,
         removeAttachmentFile,
         handleApprovalSubmit,
+        recovery,
         getPreviewError,
     } = useApprovalLogic({
         formData,
         setFormData,
         session,
         projectId,
+        isSubmitting,
         setMessage,
         setIsError,
         setIsSubmitting,
@@ -146,6 +148,7 @@ export function ApprovalForm(): React.JSX.Element {
             onPreview={handlePreview}
             message={message}
             isError={isError}
+            recovery={recovery}
             isPreviewOpen={isPreviewOpen}
             onClosePreview={closePreview}
             onConfirmPreview={confirmPreview}

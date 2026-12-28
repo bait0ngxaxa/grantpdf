@@ -43,6 +43,7 @@ export function ContractForm(): React.JSX.Element {
         isSuccessModalOpen,
         setIsSuccessModalOpen,
         generatedFileUrl,
+        recovery,
         isDirty,
     } = useDocumentForm<ContractData>({
         initialData: initialContractData,
@@ -99,6 +100,7 @@ export function ContractForm(): React.JSX.Element {
             onPreview={handlePreview}
             message={message}
             isError={isError}
+            recovery={recovery}
             isPreviewOpen={isPreviewOpen}
             onClosePreview={closePreview}
             onConfirmPreview={confirmPreview}

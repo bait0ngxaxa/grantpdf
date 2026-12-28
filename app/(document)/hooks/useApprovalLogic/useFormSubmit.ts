@@ -1,22 +1,41 @@
 "use client";
 
-import { useCallback, type FormEvent } from "react";
+import { useCallback, useRef, type FormEvent } from "react";
+import type { OperationRecovery } from "@/components/OperationRecoveryNotice";
 import { type ApprovalData, approvalFixedValues } from "@/config/initialData";
+import {
+    useLogicalOperation,
+    type OperationResult,
+} from "@/lib/client/upload";
+import { ATTACHMENT_UNAVAILABLE_CODE } from "@/lib/shared/constants";
 import { type UseFormSubmitProps } from "./types";
 import {
     dataURLtoFile,
     validateAttachments,
     validateSignature,
 } from "./helpers";
+import { AttachmentUploadError } from "./useFileUpload";
 import {
-    createUploadIdempotencyKey,
-    withUploadIdempotencyKey,
-} from "../uploadRequest";
+    parseDocumentSuccess,
+    sendDocumentRequest,
+    type DocumentSuccess,
+} from "../documentRequest";
+
+const APPROVAL_ENDPOINT = "/api/generate/approval";
+const FAILURE_MESSAGE = "ไม่สามารถสร้างเอกสาร Word ได้";
+/** Stands for the selected files until their uploads have IDs. Never sent. */
+const SELECTED_FILE_FIELD = "selectedAttachmentFile";
+
+interface UseFormSubmitReturn {
+    handleApprovalSubmit: (e: FormEvent<HTMLFormElement>) => Promise<void>;
+    recovery: OperationRecovery;
+}
 
 export function useFormSubmit({
     formData,
     session,
     projectId,
+    isSubmitting,
     setMessage,
     setIsError,
     setIsSubmitting,
@@ -25,11 +44,71 @@ export function useFormSubmit({
     signatureCanvasData,
     attachmentFiles,
     uploadAttachmentFiles,
-    cleanupUploadedFiles,
-}: UseFormSubmitProps) {
+    adoptAttachmentFiles,
+    discardAttachmentsExcept,
+}: UseFormSubmitProps): UseFormSubmitReturn {
+    const sentFiles = useRef<File[]>([]);
+    const { unresolved, isBusy, submit, retry, startNew } =
+        useLogicalOperation<DocumentSuccess>({
+            userId: session?.user?.id ?? "",
+            scope: APPROVAL_ENDPOINT,
+            send: sendDocumentRequest,
+            parseSuccess: parseDocumentSuccess,
+            failureMessage: FAILURE_MESSAGE,
+        });
+
+    const execute = useCallback(
+        async (
+            action: () => Promise<OperationResult<DocumentSuccess> | null>,
+        ): Promise<void> => {
+            if (isBusy()) return;
+            setIsSubmitting(true);
+            setMessage(null);
+            setIsError(false);
+
+            try {
+                const result = await action();
+                if (!result) return;
+                if (result.phase !== "failed") {
+                    adoptAttachmentFiles(sentFiles.current);
+                }
+                if (result.phase === "completed") {
+                    setIsSuccessModalOpen(true);
+                } else if (result.phase === "failed") {
+                    if (result.code === ATTACHMENT_UNAVAILABLE_CODE) {
+                        // Reusing a file that no longer exists can never work.
+                        void discardAttachmentsExcept([]);
+                    }
+                    setMessage(result.message);
+                    setIsError(true);
+                }
+            } catch (error: unknown) {
+                console.error("Error preparing approval request:", error);
+                setMessage(
+                    error instanceof AttachmentUploadError
+                        ? error.message
+                        : FAILURE_MESSAGE,
+                );
+                setIsError(true);
+            } finally {
+                setIsSubmitting(false);
+            }
+        },
+        [
+            isBusy,
+            adoptAttachmentFiles,
+            discardAttachmentsExcept,
+            setMessage,
+            setIsError,
+            setIsSubmitting,
+            setIsSuccessModalOpen,
+        ],
+    );
+
     const handleApprovalSubmit = useCallback(
         async (e: FormEvent<HTMLFormElement>): Promise<void> => {
             e.preventDefault();
+            if (isBusy()) return;
 
             // Validate session
             if (!session) {
@@ -60,120 +139,86 @@ export function useFormSubmit({
                 return;
             }
 
-            setIsSubmitting(true);
-            setMessage(null);
-            setIsError(false);
+            const content = new FormData();
 
-            let uploadedAttachments: string[] = [];
-            try {
-                const data = new FormData();
-
-                // Append form data
-                Object.keys(formData).forEach((key) => {
-                    if (key === "attachments") {
-                        data.append(
-                            "attachments",
-                            JSON.stringify(formData.attachments),
-                        );
-                    } else {
-                        data.append(
-                            key,
-                            formData[key as keyof ApprovalData] as string,
-                        );
-                    }
-                });
-
-                // Append fixed values
-                Object.keys(approvalFixedValues).forEach((key) => {
-                    data.append(
-                        key,
-                        approvalFixedValues[
-                            key as keyof typeof approvalFixedValues
-                        ],
+            // Append form data
+            Object.keys(formData).forEach((key) => {
+                if (key === "attachments") {
+                    content.append(
+                        "attachments",
+                        JSON.stringify(formData.attachments),
                     );
-                });
-
-                // Handle signature file
-                if (signatureFile) {
-                    data.append("signatureFile", signatureFile);
-                }
-
-                // Handle canvas signature
-                if (signatureCanvasData) {
-                    const canvasSignatureFile = dataURLtoFile(
-                        signatureCanvasData,
-                        "canvas-signature.png",
-                    );
-
-                    if (!canvasSignatureFile) {
-                        setMessage("เกิดข้อผิดพลาดในการประมวลผลลายเซ็น");
-                        setIsError(true);
-                        setIsSubmitting(false);
-                        return;
-                    }
-
-                    data.append("canvasSignatureFile", canvasSignatureFile);
-                }
-
-                // Upload attachment files
-                if (attachmentFiles.length > 0) {
-                    uploadedAttachments = await uploadAttachmentFiles(attachmentFiles);
-                    data.append(
-                        "attachmentFileIds",
-                        JSON.stringify(uploadedAttachments),
-                    );
-                }
-
-                // Append user info
-                if (session.user?.id) {
-                    data.append("userId", session.user.id.toString());
-                }
-                if (session.user?.email) {
-                    data.append("userEmail", session.user.email);
-                }
-
-                // Append project ID
-                if (projectId) {
-                    data.append("projectId", projectId);
-                }
-
-                // Submit to API
-                const response = await fetch(
-                    "/api/generate/approval",
-                    withUploadIdempotencyKey(
-                        { method: "POST", body: data },
-                        createUploadIdempotencyKey(),
-                    ),
-                );
-
-                if (response.ok) {
-                    const result = await response.json();
-                    if (
-                        result.success &&
-                        result.downloadUrl
-                    ) {
-                        setIsSuccessModalOpen(true);
-                    } else {
-                        throw new Error("ไม่สามารถสร้างเอกสาร Word ได้");
-                    }
                 } else {
-                    throw new Error(
-                        (await response.text()) || "ไม่สามารถสร้างเอกสาร Word ได้",
+                    content.append(
+                        key,
+                        formData[key as keyof ApprovalData] as string,
                     );
                 }
-            } catch (error: unknown) {
-                await cleanupUploadedFiles(uploadedAttachments);
-                setMessage(
-                    error instanceof Error
-                        ? error.message
-                        : "เกิดข้อผิดพลาดในการเชื่อมต่อ",
-                );
-                setIsError(true);
-            } finally {
-                setIsSubmitting(false);
+            });
+
+            // Append fixed values
+            Object.entries(approvalFixedValues).forEach(([key, value]) => {
+                content.append(key, value);
+            });
+
+            // Handle signature file
+            if (signatureFile) {
+                content.append("signatureFile", signatureFile);
             }
+
+            // Handle canvas signature
+            if (signatureCanvasData) {
+                const canvasSignatureFile = dataURLtoFile(
+                    signatureCanvasData,
+                    "canvas-signature.png",
+                );
+
+                if (!canvasSignatureFile) {
+                    setMessage("เกิดข้อผิดพลาดในการประมวลผลลายเซ็น");
+                    setIsError(true);
+                    return;
+                }
+
+                content.append("canvasSignatureFile", canvasSignatureFile);
+            }
+
+            // Append user info
+            if (session.user?.id) {
+                content.append("userId", session.user.id.toString());
+            }
+            if (session.user?.email) {
+                content.append("userEmail", session.user.email);
+            }
+
+            // Append project ID
+            if (projectId) {
+                content.append("projectId", projectId);
+            }
+            for (const file of attachmentFiles) {
+                content.append(SELECTED_FILE_FIELD, file);
+            }
+
+            const prepareBody = async (): Promise<FormData> => {
+                sentFiles.current = [];
+                void discardAttachmentsExcept(attachmentFiles);
+                const body = new FormData();
+                for (const [name, value] of content.entries()) {
+                    if (name !== SELECTED_FILE_FIELD) body.append(name, value);
+                }
+                if (attachmentFiles.length > 0) {
+                    const fileIds = await uploadAttachmentFiles(attachmentFiles);
+                    body.append("attachmentFileIds", JSON.stringify(fileIds));
+                }
+                sentFiles.current = attachmentFiles;
+                return body;
+            };
+
+            await execute(() =>
+                submit({ url: APPROVAL_ENDPOINT, content, prepareBody }),
+            );
         },
         [
+            isBusy,
             formData,
             session,
             projectId,
@@ -181,13 +226,21 @@ export function useFormSubmit({
             signatureCanvasData,
             attachmentFiles,
             uploadAttachmentFiles,
-            cleanupUploadedFiles,
+            discardAttachmentsExcept,
+            execute,
+            submit,
             setMessage,
             setIsError,
-            setIsSubmitting,
-            setIsSuccessModalOpen,
         ],
     );
 
-    return { handleApprovalSubmit };
+    return {
+        handleApprovalSubmit,
+        recovery: {
+            unresolved,
+            isSubmitting,
+            onRetry: () => void execute(retry),
+            onStartNew: startNew,
+        },
+    };
 }

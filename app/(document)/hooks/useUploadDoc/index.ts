@@ -6,11 +6,13 @@ import { useUploadState } from "./useUploadState";
 import { useProjectList } from "./useProjectList";
 import { useFileHandlers } from "./useFileHandlers";
 import { useFileUpload } from "./useFileUpload";
+import { useDocumentAuth } from "../../contexts/DocumentAuthContext";
 
 export type { UseUploadDocReturn } from "./types";
 
 export function useUploadDoc(): UseUploadDocReturn {
     const searchParams = useSearchParams();
+    const { session } = useDocumentAuth();
 
     // Upload state
     const {
@@ -44,10 +46,12 @@ export function useUploadDoc(): UseUploadDocReturn {
     });
 
     // File upload
-    const { handleUpload } = useFileUpload({
+    const { handleUpload, recovery } = useFileUpload({
+        userId: session.user.id,
         selectedFile,
         selectedProjectId,
         fileInputRef,
+        isUploading,
         setIsUploading,
         setUploadMessage,
         setUploadSuccess,
@@ -69,6 +73,7 @@ export function useUploadDoc(): UseUploadDocReturn {
         handleDragOver,
         handleDrop,
         handleUpload,
+        recovery,
         setSelectedFile,
     };
 }

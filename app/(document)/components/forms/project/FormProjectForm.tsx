@@ -44,6 +44,7 @@ export function FormProjectForm(): React.JSX.Element {
         isSuccessModalOpen,
         setIsSuccessModalOpen,
         generatedFileUrl,
+        recovery,
         isDirty,
     } = useDocumentForm<FormProjectData>({
         initialData: initialFormProjectData,
@@ -91,6 +92,7 @@ export function FormProjectForm(): React.JSX.Element {
             onPreview={handlePreview}
             message={message}
             isError={isError}
+            recovery={recovery}
             isPreviewOpen={isPreviewOpen}
             onClosePreview={closePreview}
             onConfirmPreview={confirmPreview}

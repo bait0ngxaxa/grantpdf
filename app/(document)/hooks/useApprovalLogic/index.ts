@@ -39,19 +39,18 @@ export function useApprovalLogic(
     } = useAttachmentHandlers({ setFormData });
 
     // File upload
-    const { uploadAttachmentFiles, cleanupUploadedFiles } = useFileUpload({
+    const attachmentUploads = useFileUpload({
         session,
         projectId,
     });
 
     // Form submission
-    const { handleApprovalSubmit } = useFormSubmit({
+    const { handleApprovalSubmit, recovery } = useFormSubmit({
         ...props,
         signatureFile,
         signatureCanvasData,
         attachmentFiles,
-        uploadAttachmentFiles,
-        cleanupUploadedFiles,
+        ...attachmentUploads,
     });
 
     // Preview validation
@@ -77,6 +76,7 @@ export function useApprovalLogic(
         handleAttachmentFilesChange,
         removeAttachmentFile,
         handleApprovalSubmit,
+        recovery,
         getPreviewError,
     };
 }

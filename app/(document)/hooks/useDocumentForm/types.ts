@@ -1,6 +1,7 @@
 "use client";
 
 import { type ChangeEvent, type FormEvent } from "react";
+import type { OperationRecovery } from "@/components/OperationRecoveryNotice";
 import { type Session } from "@/lib/server/auth/types";
 
 // =====================================================
@@ -39,6 +40,7 @@ export interface UseDocumentFormReturn<T> {
     ) => void;
     handleSubmit: (e: FormEvent<HTMLFormElement>) => Promise<void>;
     isDirty: boolean;
+    recovery: OperationRecovery;
 
     // Utilities
     resetForm: () => void;
@@ -73,6 +75,7 @@ export interface UseFormSubmitProps<T> {
     projectId?: string;
     prepareFormData?: (data: T, formData: FormData) => void;
     onSuccess?: (result: unknown) => void;
+    isSubmitting: boolean;
     setIsSubmitting: React.Dispatch<React.SetStateAction<boolean>>;
     setMessage: React.Dispatch<React.SetStateAction<string | null>>;
     setIsError: React.Dispatch<React.SetStateAction<boolean>>;
