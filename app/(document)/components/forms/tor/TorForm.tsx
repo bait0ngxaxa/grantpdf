@@ -52,6 +52,7 @@ export function TorForm(): React.JSX.Element {
         isSuccessModalOpen,
         setIsSuccessModalOpen,
         generatedFileUrl,
+        recovery,
     } = useDocumentForm<TORData>({
         initialData: initialTORData,
         apiEndpoint: "/api/generate/tor",
@@ -143,6 +144,7 @@ export function TorForm(): React.JSX.Element {
             onPreview={handlePreview}
             message={message}
             isError={isError}
+            recovery={recovery}
             isPreviewOpen={isPreviewOpen}
             onClosePreview={closePreview}
             onConfirmPreview={confirmPreview}

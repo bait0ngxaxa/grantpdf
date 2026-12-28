@@ -45,6 +45,7 @@ export const DashboardModals = () => {
             <ProjectReportModal
                 isOpen={isReportModalOpen}
                 project={selectedProjectForReport}
+                userId={session?.user?.id ?? ""}
                 onClose={closeReportModal}
                 onReportSubmitted={fetchUserData}
             />

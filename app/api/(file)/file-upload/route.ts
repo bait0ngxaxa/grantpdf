@@ -17,19 +17,26 @@ import {
 import { logAudit } from "@/lib/server/audit/auditLog";
 import {
     FILE_UPLOAD,
+    IDEMPOTENCY_CODES,
     IDEMPOTENCY_MESSAGES,
     RATE_LIMIT,
     STORAGE_QUOTA,
     getMaxUploadSizeBytesByFileName,
     getMaxUploadSizeMbByFileName,
+    type IdempotencyCode,
 } from "@/lib/shared/constants";
 import { parsePositiveIntId } from "@/lib/shared/http/id";
 import { buildAuditContext } from "@/lib/api/requestContext";
+import {
+    refuseUnexpectedFormUser,
+    refuseUnexpectedUser,
+} from "@/lib/api/expectedUser";
 import { applyRateLimit } from "@/lib/server/rate-limit/rateLimit";
 import {
     publicErrorResponse,
     rateLimitExceededResponse,
     validationErrorResponse,
+    withIdempotencyOutcome,
 } from "@/lib/api/responses";
 import { publicApiError } from "@/lib/shared/http/apiError";
 import { buildProjectAccessWhere } from "@/lib/services/projectService";
@@ -92,6 +99,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             );
         }
 
+        const accountError = refuseUnexpectedUser(
+            request,
+            guard.userId,
+            rateLimitResult.headers,
+        );
+        if (accountError) return accountError;
+
         if (!getRequestIdempotencyKey(request)) {
             return validationErrorResponse(
                 IDEMPOTENCY_MESSAGES.REQUIRED_KEY,
@@ -100,6 +114,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         }
 
         const formData = await request.formData();
+        const formAccountError = refuseUnexpectedFormUser(
+            formData,
+            guard.userId,
+            rateLimitResult.headers,
+        );
+        if (formAccountError) return formAccountError;
+
         const fileEntry = formData.get("file");
         const projectIdEntry = formData.get("projectId");
 
@@ -301,17 +322,24 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             await removeOwnedFile(staged);
         }
         if (committed || error instanceof StorageCommitUnknown) {
-            return publicErrorResponse(error, "ไม่สามารถยืนยันผลได้ กรุณาตรวจสอบรายการ");
+            return withIdempotencyOutcome(
+                publicErrorResponse(error, "ไม่สามารถยืนยันผลได้ กรุณาตรวจสอบรายการ"),
+                IDEMPOTENCY_CODES.COMMIT_UNKNOWN,
+            );
         }
         if (published) {
             await removeOwnedFile(published);
         }
+        let outcome: IdempotencyCode | null = null;
         if (idempotencyRecordId !== null) {
+            outcome = IDEMPOTENCY_CODES.FAILED;
             await failUploadIdempotency(
                 idempotencyRecordId,
                 idempotencyLeaseToken,
                 error,
             ).catch(async (idempotencyError: unknown) => {
+                // Another request may own the key now, so its result is not ours to deny.
+                outcome = IDEMPOTENCY_CODES.COMMIT_UNKNOWN;
                 console.error("Failed to update upload idempotency state:", idempotencyError);
                 await markDocumentIdempotencyRecoveryRequired({
                     recordId: idempotencyRecordId as bigint,
@@ -329,7 +357,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             });
         }
         console.error("FILE_UPLOAD_FAILED");
-        return publicErrorResponse(error, "ไม่สามารถอัปโหลดไฟล์ได้");
+        const response = publicErrorResponse(error, "ไม่สามารถอัปโหลดไฟล์ได้");
+        return outcome ? withIdempotencyOutcome(response, outcome) : response;
     } finally {
         stopHeartbeat?.();
     }

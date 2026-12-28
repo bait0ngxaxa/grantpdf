@@ -50,7 +50,8 @@ export function useAttachmentHandlers({
                     !prev.some(
                         (existingFile) =>
                             existingFile.name === file.name &&
-                            existingFile.size === file.size,
+                            existingFile.size === file.size &&
+                            existingFile.lastModified === file.lastModified,
                     ),
             );
             return [...prev, ...newFiles];

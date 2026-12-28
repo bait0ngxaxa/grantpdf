@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { DashboardSkeleton } from "@/components/ui";
+import { DashboardSkeleton, ErrorState } from "@/components/ui";
 import { ROUTES } from "@/lib/shared/constants";
 import {
     createRefreshOwnerId,
@@ -69,6 +69,8 @@ export default function SessionRefreshClient({
     callbackUrl,
 }: SessionRefreshClientProps): React.JSX.Element {
     const router = useRouter();
+    const [isUnavailable, setIsUnavailable] = useState(false);
+    const [attempt, setAttempt] = useState(0);
 
     useEffect(() => {
         let cancelled = false;
@@ -84,6 +86,12 @@ export default function SessionRefreshClient({
                 return;
             }
 
+            // Only 401 means the session ended. Anything else may be temporary.
+            if (response?.status !== 401) {
+                setIsUnavailable(true);
+                return;
+            }
+
             const signinUrl = new URL(ROUTES.SIGNIN, window.location.origin);
             signinUrl.searchParams.set("reason", "session-expired");
             router.replace(signinUrl.pathname + signinUrl.search);
@@ -94,7 +102,27 @@ export default function SessionRefreshClient({
         return () => {
             cancelled = true;
         };
-    }, [callbackUrl, router]);
+    }, [attempt, callbackUrl, router]);
+
+    const retry = (): void => {
+        setIsUnavailable(false);
+        setAttempt((current) => current + 1);
+    };
+
+    if (isUnavailable) {
+        return (
+            <main className="min-h-screen bg-slate-50 dark:bg-slate-950">
+                <ErrorState
+                    title="ยังต่ออายุการเข้าสู่ระบบไม่ได้"
+                    description="ระบบขัดข้องชั่วคราว การเข้าสู่ระบบของคุณยังไม่ถูกยกเลิก กรุณาลองใหม่อีกครั้ง"
+                    onRetry={retry}
+                    homeHref={ROUTES.SIGNIN}
+                    homeLabel="ไปหน้าเข้าสู่ระบบ"
+                    headingLevel="h1"
+                />
+            </main>
+        );
+    }
 
     return (
         <main

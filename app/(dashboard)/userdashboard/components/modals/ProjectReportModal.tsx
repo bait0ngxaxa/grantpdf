@@ -18,10 +18,12 @@ import {
     getMaxUploadSizeBytesByFileName,
     getMaxUploadSizeMbByFileName,
 } from "@/lib/shared/constants";
+import { OperationRecoveryNotice } from "@/components/OperationRecoveryNotice";
 import {
-    createUploadIdempotencyKey,
-    fetchWithUploadRetry,
-} from "@/lib/upload/clientRequest";
+    sendUploadRequest,
+    useLogicalOperation,
+    type OperationResult,
+} from "@/lib/client/upload";
 import { PROJECT_REPORT_NOTE_MAX_LENGTH } from "@/lib/validation/constants";
 import { getReportStatusColor, getReportTypeColor } from "@/lib/shared/utils";
 import type { Project, ProjectReport } from "@/type";
@@ -38,6 +40,7 @@ import { toast } from "sonner";
 interface ProjectReportModalProps {
     isOpen: boolean;
     project: Project | null;
+    userId: string;
     onClose: () => void;
     onReportSubmitted?: () => Promise<void>;
 }
@@ -92,6 +95,18 @@ function formatFileDate(timestamp: number): string {
     }).format(new Date(timestamp));
 }
 
+function parseSubmittedReport(body: unknown): SubmitReportResponse | null {
+    return typeof body === "object" &&
+        body !== null &&
+        "report" in body &&
+        typeof body.report === "object" &&
+        body.report !== null &&
+        "id" in body.report &&
+        typeof body.report.id === "string"
+        ? (body as SubmitReportResponse)
+        : null;
+}
+
 function getErrorMessage(value: unknown, fallback: string): string {
     if (
         typeof value === "object" &&
@@ -107,6 +122,7 @@ function getErrorMessage(value: unknown, fallback: string): string {
 export const ProjectReportModal: React.FC<ProjectReportModalProps> = ({
     isOpen,
     project,
+    userId,
     onClose,
     onReportSubmitted,
 }) => {
@@ -117,6 +133,15 @@ export const ProjectReportModal: React.FC<ProjectReportModalProps> = ({
     const [reports, setReports] = useState<ProjectReport[]>([]);
     const [isLoading, setIsLoading] = useState(false);
     const [isSubmitting, setIsSubmitting] = useState(false);
+
+    const { unresolved, isBusy, submit, retry, startNew } =
+        useLogicalOperation<SubmitReportResponse>({
+            userId,
+            scope: `report:${project?.id ?? ""}`,
+            send: sendUploadRequest,
+            parseSuccess: parseSubmittedReport,
+            failureMessage: "ไม่สามารถส่งรายงานได้",
+        });
 
     const resetForm = (): void => {
         setReportType(REPORT_TYPES.PROGRESS);
@@ -161,38 +186,47 @@ export const ProjectReportModal: React.FC<ProjectReportModalProps> = ({
         return () => window.cancelAnimationFrame(frameId);
     }, [fetchReports, isOpen]);
 
-    const handleSubmit = async (): Promise<void> => {
-        if (!project || !file || fileError) return;
+    const execute = async (
+        action: () => Promise<OperationResult<SubmitReportResponse> | null>,
+    ): Promise<void> => {
+        if (isBusy()) return;
         setIsSubmitting(true);
         try {
-            const formData = new FormData();
-            formData.append("reportType", reportType);
-            formData.append("note", note);
-            formData.append("file", file);
-
-            const response = await fetchWithUploadRetry(
-                getApiUrl(project.id),
-                { method: "POST", body: formData },
-                createUploadIdempotencyKey(),
-            );
-            const data: unknown = await response.json().catch(() => null);
-            if (!response.ok) {
-                throw new Error(getErrorMessage(data, "ไม่สามารถส่งรายงานได้"));
+            const result = await action();
+            if (result?.phase === "failed") {
+                toast.error(result.message);
+                return;
             }
+            if (result?.phase !== "completed") return;
 
-            const result = data as SubmitReportResponse;
-            setReports((current) => [result.report, ...current]);
-            await onReportSubmitted?.();
+            const { report, message } = result.data;
+            setReports((current) => [
+                report,
+                ...current.filter(({ id }) => id !== report.id),
+            ]);
+            // The report is stored. A failed refresh must not look like a failed
+            // submission, which would invite a second one.
+            await onReportSubmitted?.().catch((error: unknown) => {
+                console.error("Failed to refresh after a report:", error);
+            });
             resetForm();
-            toast.success(result.message ?? "ส่งรายงานโครงการสำเร็จ");
+            toast.success(message ?? "ส่งรายงานโครงการสำเร็จ");
             onClose();
-        } catch (error) {
-            const message =
-                error instanceof Error ? error.message : "ไม่สามารถส่งรายงานได้";
-            toast.error(message);
         } finally {
-            setIsSubmitting(false);
+            // The modal may have moved on to an operation of its own.
+            if (!isBusy()) setIsSubmitting(false);
         }
+    };
+
+    const handleSubmit = async (): Promise<void> => {
+        if (!project || !file || fileError) return;
+        await execute(() => {
+            const content = new FormData();
+            content.append("reportType", reportType);
+            content.append("note", note);
+            content.append("file", file);
+            return submit({ url: getApiUrl(project.id), content });
+        });
     };
 
     const handleClose = (): void => {
@@ -499,6 +533,17 @@ export const ProjectReportModal: React.FC<ProjectReportModalProps> = ({
                         )}
                     </section>
                 </div>
+
+                <OperationRecoveryNotice
+                    unresolved={unresolved}
+                    isSubmitting={isSubmitting}
+                    onRetry={() => void execute(retry)}
+                    onStartNew={startNew}
+                    check={{
+                        label: "โหลดประวัติการส่งรายงานล่าสุด",
+                        onClick: () => void fetchReports(),
+                    }}
+                />
 
                 <DialogFooter className="gap-2 sm:gap-0">
                     <Button

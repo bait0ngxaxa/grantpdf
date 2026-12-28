@@ -41,6 +41,7 @@ export function SummaryForm(): React.JSX.Element {
         isSuccessModalOpen,
         setIsSuccessModalOpen,
         generatedFileUrl,
+        recovery,
         isDirty,
     } = useDocumentForm<SummaryData>({
         initialData: initialSummaryData,
@@ -80,6 +81,7 @@ export function SummaryForm(): React.JSX.Element {
             onPreview={handlePreview}
             message={message}
             isError={isError}
+            recovery={recovery}
             isPreviewOpen={isPreviewOpen}
             onClosePreview={closePreview}
             onConfirmPreview={confirmPreview}

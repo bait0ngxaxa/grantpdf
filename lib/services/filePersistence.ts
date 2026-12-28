@@ -1,11 +1,12 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
 import { publicApiError } from "@/lib/shared/http/apiError";
-import { USER_LIFECYCLE_STATUS } from "@/lib/shared/constants";
+import { IDEMPOTENCY_CODES, USER_LIFECYCLE_STATUS } from "@/lib/shared/constants";
 
 export class StorageCommitUnknown extends Error {
     readonly kind = "public_api_error";
     readonly status = 503;
+    readonly code = IDEMPOTENCY_CODES.COMMIT_UNKNOWN;
     readonly publicMessage = "ยังยืนยันผลการบันทึกไม่ได้ กรุณาตรวจสอบรายการก่อนลองอีกครั้ง";
 }
 

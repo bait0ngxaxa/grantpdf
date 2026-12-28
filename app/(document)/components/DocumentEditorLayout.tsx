@@ -6,6 +6,11 @@ import {
 } from "@/app/(document)/components";
 import { DocumentActionBar } from "./DocumentActionBar";
 import { DocumentFormHeader } from "./DocumentFormHeader";
+import {
+    OperationRecoveryNotice,
+    type OperationRecovery,
+} from "@/components/OperationRecoveryNotice";
+import { ROUTES } from "@/lib/shared/constants";
 import { CreateDocSuccessModal } from "@/components/ui";
 
 interface DocumentEditorLayoutProps {
@@ -24,6 +29,7 @@ interface DocumentEditorLayoutProps {
     // Feedback
     message: string | null;
     isError: boolean;
+    recovery: OperationRecovery;
 
     // Preview Modal
     isPreviewOpen: boolean;
@@ -56,6 +62,7 @@ export function DocumentEditorLayout({
     onPreview,
     message,
     isError,
+    recovery,
     isPreviewOpen,
     onClosePreview,
     onConfirmPreview,
@@ -94,6 +101,13 @@ export function DocumentEditorLayout({
             </form>
 
             <ErrorAlert message={message} isError={isError} />
+            <OperationRecoveryNotice
+                {...recovery}
+                check={{
+                    label: "เปิดรายการเอกสารในแท็บใหม่",
+                    href: ROUTES.DASHBOARD,
+                }}
+            />
 
             {/* Preview Modal */}
             <PreviewModal

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import SessionRefreshClient from "@/app/(auth)/session-refresh/SessionRefreshClient";
 import { ROUTES } from "@/lib/shared/constants";
 
@@ -53,7 +53,7 @@ describe("SessionRefreshClient", () => {
     });
 
     it("redirects to signin when refresh fails", async () => {
-        vi.mocked(fetch).mockResolvedValue({ ok: false } as Response);
+        vi.mocked(fetch).mockResolvedValue({ ok: false, status: 401 } as Response);
 
         render(<SessionRefreshClient callbackUrl="/userdashboard" />);
 
@@ -77,6 +77,21 @@ describe("SessionRefreshClient", () => {
         });
         expect(fetch).toHaveBeenCalledTimes(2);
         expect(refreshMock).not.toHaveBeenCalled();
+    });
+
+    it.each([500, 429, null])("keeps the user signed in and offers a retry after %s", async (status) => {
+        vi.mocked(fetch).mockImplementation(async () => {
+            if (status === null) throw new TypeError("Failed to fetch");
+            return { ok: false, status } as Response;
+        });
+        render(<SessionRefreshClient callbackUrl="/userdashboard" />);
+
+        const button = await screen.findByRole("button", { name: "ลองใหม่อีกครั้ง" });
+        expect(replaceMock).not.toHaveBeenCalled();
+        vi.mocked(fetch).mockResolvedValue({ ok: true, status: 200 } as Response);
+        fireEvent.click(button);
+        await waitFor(() => expect(replaceMock).toHaveBeenCalledWith("/userdashboard"));
+        expect(replaceMock).toHaveBeenCalledOnce();
     });
 
     it("waits for another tab refresh instead of issuing a competing request", async () => {

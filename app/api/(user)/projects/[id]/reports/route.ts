@@ -8,10 +8,12 @@ import { isGuardError, requireUserSession } from "@/lib/server/auth/guards";
 import { prisma } from "@/lib/server/db";
 import {
     FILE_UPLOAD,
+    IDEMPOTENCY_CODES,
     IDEMPOTENCY_MESSAGES,
     RATE_LIMIT,
     getMaxUploadSizeBytesByFileName,
     getMaxUploadSizeMbByFileName,
+    type IdempotencyCode,
 } from "@/lib/shared/constants";
 import {
     ensureStorageDir,
@@ -21,6 +23,10 @@ import {
     validateDetectedFileMime,
 } from "@/lib/server/storage";
 import { parsePositiveIntId } from "@/lib/shared/http/id";
+import {
+    refuseUnexpectedFormUser,
+    refuseUnexpectedUser,
+} from "@/lib/api/expectedUser";
 import { applyRateLimit } from "@/lib/server/rate-limit/rateLimit";
 import { logAudit } from "@/lib/server/audit/auditLog";
 import { publicApiError } from "@/lib/shared/http/apiError";
@@ -33,6 +39,7 @@ import {
     publicErrorResponse,
     rateLimitExceededResponse,
     validationErrorResponse,
+    withIdempotencyOutcome,
 } from "@/lib/api/responses";
 import { projectReportSchema } from "@/lib/validation/schemas";
 import {
@@ -198,6 +205,13 @@ export async function POST(
             );
         }
 
+        const accountError = refuseUnexpectedUser(
+            req,
+            guard.userId,
+            rateLimitResult.headers,
+        );
+        if (accountError) return accountError;
+
         if (!getRequestIdempotencyKey(req)) {
             return validationErrorResponse(
                 IDEMPOTENCY_MESSAGES.REQUIRED_KEY,
@@ -207,6 +221,13 @@ export async function POST(
 
         const projectId = await resolveProjectId(context);
         const formData = await req.formData();
+        const formAccountError = refuseUnexpectedFormUser(
+            formData,
+            guard.userId,
+            rateLimitResult.headers,
+        );
+        if (formAccountError) return formAccountError;
+
         const fileEntry = formData.get("file");
         if (!(fileEntry instanceof File)) {
             throw publicApiError(400, "กรุณาเลือกไฟล์รายงาน");
@@ -299,17 +320,24 @@ export async function POST(
         );
     } catch (error) {
         if (committed || error instanceof StorageCommitUnknown) {
-            return publicErrorResponse(error, "ไม่สามารถยืนยันผลได้ กรุณาตรวจสอบรายการ");
+            return withIdempotencyOutcome(
+                publicErrorResponse(error, "ไม่สามารถยืนยันผลได้ กรุณาตรวจสอบรายการ"),
+                IDEMPOTENCY_CODES.COMMIT_UNKNOWN,
+            );
         }
         if (published) {
             await removeOwnedFile(published);
         }
+        let outcome: IdempotencyCode | null = null;
         if (idempotencyRecordId !== null) {
+            outcome = IDEMPOTENCY_CODES.FAILED;
             await failUploadIdempotency(
                 idempotencyRecordId,
                 idempotencyLeaseToken,
                 error,
             ).catch(async (idempotencyError: unknown) => {
+                // Another request may own the key now, so its result is not ours to deny.
+                outcome = IDEMPOTENCY_CODES.COMMIT_UNKNOWN;
                 console.error(
                     "Failed to update project report idempotency state:",
                     idempotencyError,
@@ -330,7 +358,8 @@ export async function POST(
             });
         }
         console.error("REPORT_SUBMISSION_FAILED");
-        return publicErrorResponse(error, "ไม่สามารถส่งรายงานโครงการได้");
+        const response = publicErrorResponse(error, "ไม่สามารถส่งรายงานโครงการได้");
+        return outcome ? withIdempotencyOutcome(response, outcome) : response;
     } finally {
         stopHeartbeat?.();
     }

@@ -6,10 +6,17 @@ import {
     type DocumentIdempotencyContext,
 } from "@/lib/document";
 import { isGuardError, requireUserSession } from "@/lib/server/auth/guards";
+import {
+    refuseUnexpectedFormUser,
+    refuseUnexpectedUser,
+} from "@/lib/api/expectedUser";
 import { applyRateLimit } from "@/lib/server/rate-limit/rateLimit";
 import {
+    IDEMPOTENCY_CODES,
+    IDEMPOTENCY_HEADERS,
     IDEMPOTENCY_MESSAGES,
     RATE_LIMIT,
+    type IdempotencyCode,
 } from "@/lib/shared/constants";
 import { logAudit } from "@/lib/server/audit/auditLog";
 import {
@@ -45,8 +52,11 @@ import {
     getUserAgent,
 } from "@/lib/api/requestContext";
 import {
+    idempotencyErrorResponse,
+    publicErrorResponse,
     rateLimitExceededResponse,
     validationErrorResponse,
+    withIdempotencyOutcome,
 } from "@/lib/api/responses";
 
 type DocumentType = "tor" | "approval" | "contract" | "formproject" | "summary";
@@ -236,6 +246,13 @@ export async function POST(
             );
         }
 
+        const accountError = refuseUnexpectedUser(
+            req,
+            userId,
+            rateLimitResult.headers,
+        );
+        if (accountError) return accountError;
+
         const { type } = await params;
         auditType = type;
 
@@ -261,6 +278,12 @@ export async function POST(
         }
 
         const formData = await req.formData();
+        const formAccountError = refuseUnexpectedFormUser(
+            formData,
+            userId,
+            rateLimitResult.headers,
+        );
+        if (formAccountError) return formAccountError;
         const validationError = validateDocumentPayload(type, formData);
         if (validationError) {
             return validationErrorResponse(
@@ -296,46 +319,54 @@ export async function POST(
                 status: idempotency.replay.statusCode,
                 headers: {
                     ...rateLimitResult.headers,
-                    "Idempotent-Replayed": "true",
+                    [IDEMPOTENCY_HEADERS.REPLAYED]: "true",
                 },
             });
         }
 
         if (idempotency.type === "payload_mismatch") {
-            return NextResponse.json(
+            return idempotencyErrorResponse(
+                IDEMPOTENCY_CODES.PAYLOAD_MISMATCH,
+                409,
                 {
                     error:
                         "Idempotency-Key นี้ถูกใช้กับข้อมูลคำขออื่นแล้ว กรุณาใช้ key ใหม่",
                 },
-                { status: 409, headers: rateLimitResult.headers },
+                rateLimitResult.headers,
             );
         }
 
         if (idempotency.type === "in_progress") {
-            return NextResponse.json(
+            return idempotencyErrorResponse(
+                IDEMPOTENCY_CODES.IN_PROGRESS,
+                409,
                 { error: "คำขอนี้กำลังประมวลผลอยู่ กรุณารอสักครู่" },
-                { status: 409, headers: rateLimitResult.headers },
+                rateLimitResult.headers,
             );
         }
 
         if (idempotency.type === "failed") {
-            return NextResponse.json(
+            return idempotencyErrorResponse(
+                IDEMPOTENCY_CODES.FAILED,
+                409,
                 {
                     error:
                         "Idempotency-Key นี้เคยล้มเหลวแล้ว กรุณาใช้ key ใหม่เพื่อส่งคำขออีกครั้ง",
                 },
-                { status: 409, headers: rateLimitResult.headers },
+                rateLimitResult.headers,
             );
         }
 
         if (idempotency.type === "recovery_required") {
-            return NextResponse.json(
+            return idempotencyErrorResponse(
+                IDEMPOTENCY_CODES.RECOVERY_REQUIRED,
+                503,
                 {
                     error:
                         "คำขอนี้สร้างผลลัพธ์แล้วและอยู่ระหว่างการกู้คืน กรุณาติดต่อผู้ดูแลระบบ",
                     recoveryRequired: true,
                 },
-                { status: 503, headers: rateLimitResult.headers },
+                rateLimitResult.headers,
             );
         }
 
@@ -445,19 +476,34 @@ export async function POST(
             headers: {
                 ...Object.fromEntries(response.headers.entries()),
                 ...rateLimitResult.headers,
+                // Recorded as failed above, so nothing was stored for this key.
+                ...(isSuccess
+                    ? {}
+                    : { [IDEMPOTENCY_HEADERS.OUTCOME]: IDEMPOTENCY_CODES.FAILED }),
             },
         });
     } catch (error) {
         if (error instanceof StorageCommitUnknown) {
-            return NextResponse.json({ error: error.publicMessage }, { status: error.status });
+            return idempotencyErrorResponse(error.code, error.status, {
+                error: error.publicMessage,
+            });
         }
-        if (idempotencyCompleted) return handleDocumentError(error);
+        if (idempotencyCompleted) {
+            return withIdempotencyOutcome(
+                handleDocumentError(error),
+                IDEMPOTENCY_CODES.COMMIT_UNKNOWN,
+            );
+        }
+        let outcome: IdempotencyCode | null = null;
         if (idempotencyRecordId !== null && idempotencyLeaseToken) {
+            outcome = IDEMPOTENCY_CODES.FAILED;
             await failDocumentIdempotency({
                 recordId: idempotencyRecordId,
                 leaseToken: idempotencyLeaseToken,
                 errorMessage: getErrorCode(error),
             }).catch(async (idempotencyError: unknown) => {
+                // Another request may own the key now, so its result is not ours to deny.
+                outcome = IDEMPOTENCY_CODES.COMMIT_UNKNOWN;
                 console.error(
                     "Failed to update document idempotency state:",
                     idempotencyError,
@@ -492,8 +538,10 @@ export async function POST(
                 },
             });
         }
-        if (isPublicApiError(error)) return NextResponse.json({ error: error.publicMessage }, { status: error.status });
-        return handleDocumentError(error);
+        const response = isPublicApiError(error)
+            ? publicErrorResponse(error, error.publicMessage)
+            : handleDocumentError(error);
+        return outcome ? withIdempotencyOutcome(response, outcome) : response;
     } finally {
         stopHeartbeat?.();
     }

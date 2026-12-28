@@ -30,7 +30,6 @@ export function appendSessionInfo(
     data: FormData,
     session: { user?: { id?: string | number; email?: string | null } } | null,
     projectId?: string,
-    accessToken?: string,
 ): void {
     if (session?.user?.id) {
         data.append("userId", session.user.id.toString());
@@ -40,8 +39,5 @@ export function appendSessionInfo(
     }
     if (projectId) {
         data.append("projectId", projectId);
-    }
-    if (accessToken) {
-        data.append("token", accessToken);
     }
 }

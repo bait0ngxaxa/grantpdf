@@ -76,6 +76,7 @@ npm run test:coverage  # test พร้อม coverage
 
 - [ตรวจความสอดคล้องของข้อมูลแบบอ่านอย่างเดียว](docs/operations/data-integrity-diagnostics.md)
 - [การบันทึกโครงการพร้อมกันและการตรวจรายงาน](docs/operations/project-concurrency-and-report-integrity.md)
+- [การกู้คืนคำขอที่ไม่ทราบผลและการหมุน session](docs/operations/idempotency-and-session-recovery.md)
 - [ติดตั้ง Nginx](deploy/nginx/README.md)
 - [Cloudflare Origin SSL](deploy/nginx-cloudflare-origin-ssl.md)
 - [Cloudflare Free Plan Security](deploy/cloudflare-free-plan-security.md)

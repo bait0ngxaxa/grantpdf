@@ -512,6 +512,7 @@ FROM ProjectReport t LEFT JOIN Project p ON p.id=t.projectId LEFT JOIN UserFile 
         "leases",
         [keys, domain],
         sql`t.status,t.document_type AS kind,t.request_hash IS NULL AS legacy,
+t.request_hash IS NOT NULL AND NOT REGEXP_LIKE(t.request_hash,'^[0-9a-f]{64}$','c') AS malformedHash,
 t.lease_token IS NULL OR t.lease_expires_at IS NULL OR t.heartbeat_at IS NULL AS incompleteLease,t.lease_expires_at<=NOW(6) AS expired,
 t.response_status IS NULL AS missingStatus, t.completed_at IS NULL AS missingCompletion,
 COALESCE(JSON_TYPE(t.response_body),'NULL')<>'OBJECT' AS invalidBody,
@@ -527,6 +528,8 @@ f.id AS fileId,p.id AS reportId FROM document_idempotency t LEFT JOIN UserFile f
                 keys.count("legacyHashAbsent");
                 if (r.status !== "processing") reasons.push("hashMismatchExpected");
             }
+            // The runtime compares hashes exactly, so a malformed one can never match.
+            if (r.malformedHash) reasons.push("malformedRequestHash");
             if (r.status === "processing") {
                 keys.count("processing");
                 if (r.expired) reasons.push("expired");
@@ -539,8 +542,9 @@ f.id AS fileId,p.id AS reportId FROM document_idempotency t LEFT JOIN UserFile f
                 if (r.invalidBody) reasons.push("invalidResponseBody");
                 if (r.unsafeBody) reasons.push("unsafeResponse");
                 const blocked = r.invalidBody || r.missingStatus || r.unsafeBody;
-                if (blocked && !r.legacy) reasons.push("recovery");
-                if (r.legacy || blocked) keys.count("knownNonReplayable");
+                const hashBlocked = r.legacy || r.malformedHash;
+                if (blocked && !hashBlocked) reasons.push("recovery");
+                if (hashBlocked || blocked) keys.count("knownNonReplayable");
                 else if (kind === "unknown") {
                     keys.count("replayUnknown");
                     reasons.push("unsupportedDocumentType");

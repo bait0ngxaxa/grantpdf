@@ -1,12 +1,23 @@
 "use client";
 
 import { useCallback, type FormEvent } from "react";
+import type { OperationRecovery } from "@/components/OperationRecoveryNotice";
+import {
+    useLogicalOperation,
+    type OperationResult,
+} from "@/lib/client/upload";
 import { type UseFormSubmitProps } from "./types";
 import { buildFormData, appendSessionInfo } from "./helpers";
 import {
-    createUploadIdempotencyKey,
-    withUploadIdempotencyKey,
-} from "../uploadRequest";
+    parseDocumentSuccess,
+    sendDocumentRequest,
+    type DocumentSuccess,
+} from "../documentRequest";
+
+interface UseFormSubmitReturn {
+    handleSubmit: (e: FormEvent<HTMLFormElement>) => Promise<void>;
+    recovery: OperationRecovery;
+}
 
 export function useFormSubmit<T extends object>({
     session,
@@ -16,124 +27,58 @@ export function useFormSubmit<T extends object>({
     projectId,
     prepareFormData,
     onSuccess,
+    isSubmitting,
     setIsSubmitting,
     setMessage,
     setIsError,
     setGeneratedFileUrl,
     setIsSuccessModalOpen,
-}: UseFormSubmitProps<T>) {
-    const handleSubmit = useCallback(
-        async (e: FormEvent<HTMLFormElement>) => {
-            e.preventDefault();
+}: UseFormSubmitProps<T>): UseFormSubmitReturn {
+    const { unresolved, isBusy, submit, retry, startNew } =
+        useLogicalOperation<DocumentSuccess>({
+            userId: session?.user?.id ?? "",
+            scope: apiEndpoint,
+            send: sendDocumentRequest,
+            parseSuccess: parseDocumentSuccess,
+            failureMessage: `ไม่สามารถสร้างเอกสาร ${documentType} ได้`,
+        });
 
-            if (!session) {
-                setMessage("คุณต้องเข้าสู่ระบบก่อน");
-                setIsError(true);
-                return;
-            }
-
+    const execute = useCallback(
+        async (
+            action: () => Promise<OperationResult<DocumentSuccess> | null>,
+        ): Promise<void> => {
+            // Checked before any state changes: a second event in the same turn
+            // still sees the old isSubmitting value.
+            if (isBusy()) return;
             setIsSubmitting(true);
             setMessage(null);
             setGeneratedFileUrl(null);
             setIsError(false);
 
             try {
-                const data = buildFormData(formData);
-
-                // Append session info
-                const sessionWithToken = session as { accessToken?: string };
-                appendSessionInfo(
-                    data,
-                    session,
-                    projectId,
-                    sessionWithToken?.accessToken,
-                );
-
-                // Custom form data preparation
-                if (prepareFormData) {
-                    prepareFormData(formData, data);
-                }
-
-                const response = await fetch(
-                    apiEndpoint,
-                    withUploadIdempotencyKey(
-                        { method: "POST", body: data },
-                        createUploadIdempotencyKey(),
-                    ),
-                );
-
-                if (response.ok) {
-                    const contentType = response.headers.get("content-type");
-
-                    if (
-                        contentType &&
-                        contentType.includes("application/json")
-                    ) {
-                        const result = await response.json();
-                        const fileUrl = result.downloadUrl;
-
-                        if (result.success && fileUrl) {
-                            setGeneratedFileUrl(fileUrl);
-                            setMessage(
-                                `สร้างเอกสาร ${documentType} สำเร็จแล้ว!${
-                                    result.project?.name
-                                        ? ` โครงการ: ${result.project.name}`
-                                        : ""
-                                }`,
-                            );
-                            setIsError(false);
-                            setIsSuccessModalOpen(true);
-                            if (onSuccess) onSuccess(result);
-                        } else if (fileUrl) {
-                            const fullUrl = window.location.origin + fileUrl;
-                            setGeneratedFileUrl(fullUrl);
-                            setMessage(
-                                `สร้างเอกสาร ${documentType} สำเร็จแล้ว!`,
-                            );
-                            setIsError(false);
-                            setIsSuccessModalOpen(true);
-                            if (onSuccess) onSuccess(result);
-                        } else {
-                            setMessage(
-                                `ไม่สามารถสร้างเอกสาร ${documentType} ได้`,
-                            );
-                            setIsError(true);
-                        }
-                    } else {
-                        // Handle blob response
-                        const blob = await response.blob();
-                        const url = URL.createObjectURL(blob);
-                        setGeneratedFileUrl(url);
-                        setMessage(`สร้างเอกสาร ${documentType} สำเร็จแล้ว!`);
-                        setIsError(false);
-                        setIsSuccessModalOpen(true);
-                    }
-                } else {
-                    // Handle error response inline
-                    const errorText = await response.text();
+                const result = await action();
+                if (result?.phase === "completed") {
+                    const { downloadUrl, projectName, body } = result.data;
+                    setGeneratedFileUrl(downloadUrl);
                     setMessage(
-                        `เกิดข้อผิดพลาด: ${
-                            errorText ||
-                            `ไม่สามารถสร้างเอกสาร ${documentType} ได้`
+                        `สร้างเอกสาร ${documentType} สำเร็จแล้ว!${
+                            projectName ? ` โครงการ: ${projectName}` : ""
                         }`,
                     );
+                    setIsSuccessModalOpen(true);
+                    onSuccess?.(body);
+                } else if (result?.phase === "failed") {
+                    setMessage(`เกิดข้อผิดพลาด: ${result.message}`);
                     setIsError(true);
                 }
-            } catch (error) {
-                console.error("Error submitting form:", error);
-                setMessage("เกิดข้อผิดพลาดในการเชื่อมต่อ");
-                setIsError(true);
             } finally {
-                setIsSubmitting(false);
+                // The form may have moved on to an operation of its own.
+                if (!isBusy()) setIsSubmitting(false);
             }
         },
         [
-            session,
-            formData,
-            apiEndpoint,
+            isBusy,
             documentType,
-            projectId,
-            prepareFormData,
             onSuccess,
             setIsSubmitting,
             setMessage,
@@ -143,5 +88,43 @@ export function useFormSubmit<T extends object>({
         ],
     );
 
-    return { handleSubmit };
+    const handleSubmit = useCallback(
+        async (e: FormEvent<HTMLFormElement>): Promise<void> => {
+            e.preventDefault();
+
+            if (!session) {
+                setMessage("คุณต้องเข้าสู่ระบบก่อน");
+                setIsError(true);
+                return;
+            }
+
+            await execute(() => {
+                const content = buildFormData(formData);
+                appendSessionInfo(content, session, projectId);
+                prepareFormData?.(formData, content);
+                return submit({ url: apiEndpoint, content });
+            });
+        },
+        [
+            session,
+            formData,
+            apiEndpoint,
+            projectId,
+            prepareFormData,
+            execute,
+            submit,
+            setMessage,
+            setIsError,
+        ],
+    );
+
+    return {
+        handleSubmit,
+        recovery: {
+            unresolved,
+            isSubmitting,
+            onRetry: () => void execute(retry),
+            onStartNew: startNew,
+        },
+    };
 }

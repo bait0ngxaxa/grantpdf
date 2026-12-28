@@ -1,4 +1,5 @@
 import { randomBytes, createHash } from "crypto";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
 import { SESSION, USER_LIFECYCLE_STATUS } from "@/lib/shared/constants";
 import {
@@ -47,12 +48,24 @@ export type RotateRefreshSessionResult =
       }
     | { status: "invalid" | "expired" | "revoked" | "reused" | "stale" };
 
-type AuthSessionTransaction = {
-    authSession: {
-        create: typeof prisma.authSession.create;
-        findUnique: typeof prisma.authSession.findUnique;
-        updateMany: typeof prisma.authSession.updateMany;
-    };
+type LockedSession = {
+    id: bigint;
+    userId: number;
+    sessionId: string;
+    familyId: string;
+    sessionVersion: number;
+    expiresAt: Date;
+    revokedAt: Date | null;
+    rotatedAt: Date | null;
+    ip: string | null;
+    userAgent: string | null;
+};
+
+type LockedUser = {
+    id: number;
+    role: string;
+    status: string;
+    sessionVersion: number;
 };
 
 function addSeconds(date: Date, seconds: number): Date {
@@ -108,7 +121,7 @@ export async function createRefreshSession(
 }
 
 async function revokeFamily(
-    tx: AuthSessionTransaction,
+    tx: Prisma.TransactionClient,
     familyId: string,
     now: Date
 ): Promise<void> {
@@ -121,19 +134,43 @@ async function revokeFamily(
     });
 }
 
-function shouldRejectSession(session: {
-    expiresAt: Date;
-    revokedAt: Date | null;
-    rotatedAt: Date | null;
-    sessionVersion: number;
-    user: { sessionVersion: number; status: string };
-}): "expired" | "revoked" | "reused" | null {
+function shouldRejectSession(
+    session: LockedSession,
+    user: LockedUser,
+    now: Date,
+): "expired" | "revoked" | "reused" | null {
     if (session.revokedAt) return "revoked";
-    if (session.user.status !== USER_LIFECYCLE_STATUS.ACTIVE) return "revoked";
+    if (user.status !== USER_LIFECYCLE_STATUS.ACTIVE) return "revoked";
     if (session.rotatedAt) return "reused";
-    if (session.expiresAt.getTime() <= Date.now()) return "expired";
-    if (session.sessionVersion !== session.user.sessionVersion) return "revoked";
+    if (session.expiresAt.getTime() <= now.getTime()) return "expired";
+    if (session.sessionVersion !== user.sessionVersion) return "revoked";
     return null;
+}
+
+/**
+ * Locks and returns the current committed rows. An ordinary read would return
+ * the REPEATABLE READ snapshot, which can predate a rotation or revocation this
+ * transaction has just waited for.
+ *
+ * User is locked before AuthSession, the order used by password reset, role
+ * change and account deactivation. A shared User lock is enough to keep its
+ * status and session version fixed until the successor is committed.
+ */
+async function lockSession(
+    tx: Prisma.TransactionClient,
+    target: { id: bigint; userId: number },
+): Promise<{ session: LockedSession; user: LockedUser } | null> {
+    const [user] = await tx.$queryRaw<LockedUser[]>`
+        SELECT id, role, status, sessionVersion
+        FROM User WHERE id = ${target.userId} FOR SHARE`;
+    if (!user) return null;
+    const [session] = await tx.$queryRaw<LockedSession[]>`
+        SELECT id, user_id AS userId, session_id AS sessionId, family_id AS familyId,
+            session_version AS sessionVersion, expires_at AS expiresAt,
+            revoked_at AS revokedAt, rotated_at AS rotatedAt,
+            ip, user_agent AS userAgent
+        FROM auth_sessions WHERE id = ${target.id} FOR UPDATE`;
+    return session ? { session, user } : null;
 }
 
 function isWithinConcurrentRotationGrace(
@@ -150,30 +187,25 @@ export async function rotateRefreshSession(
     refreshToken: string,
     ip?: string | null,
 ): Promise<RotateRefreshSessionResult> {
-    const refreshTokenHash = hashRefreshToken(refreshToken);
-    const now = new Date();
+    // Only identifies the rows to lock. A token hash never moves to another row.
+    const target = await prisma.authSession.findUnique({
+        where: { refreshTokenHash: hashRefreshToken(refreshToken) },
+        select: { id: true, userId: true },
+    });
+    if (!target) return { status: "invalid" };
+
     let sessionCacheToDelete: string | null = null;
     let familyCacheToDelete: string | null = null;
 
     const result = await prisma.$transaction(
         async (tx): Promise<RotateRefreshSessionResult> => {
-            const session = await tx.authSession.findUnique({
-                where: { refreshTokenHash },
-                include: {
-                    user: {
-                        select: {
-                            id: true,
-                            role: true,
-                            sessionVersion: true,
-                            status: true,
-                        },
-                    },
-                },
-            });
+            const locked = await lockSession(tx, target);
+            if (!locked) return { status: "invalid" };
+            const { session, user } = locked;
+            // Read after the lock waits, so waiting never extends the grace window.
+            const now = new Date();
 
-            if (!session) return { status: "invalid" };
-
-            const rejectStatus = shouldRejectSession(session);
+            const rejectStatus = shouldRejectSession(session, user, now);
             if (rejectStatus === "reused") {
                 if (isWithinConcurrentRotationGrace(session.rotatedAt, now)) {
                     return { status: "stale" };
@@ -210,37 +242,19 @@ export async function rotateRefreshSession(
                 },
             });
 
+            // Unreachable while the row lock is held. Rolls back rather than guessing.
             if (rotation.count !== 1) {
-                const currentSession = await tx.authSession.findUnique({
-                    where: { id: session.id },
-                    select: {
-                        familyId: true,
-                        revokedAt: true,
-                        rotatedAt: true,
-                    },
-                });
-
-                if (
-                    currentSession &&
-                    !currentSession.revokedAt &&
-                    isWithinConcurrentRotationGrace(currentSession.rotatedAt, now)
-                ) {
-                    return { status: "stale" };
-                }
-
-                await revokeFamily(tx, session.familyId, now);
-                familyCacheToDelete = session.familyId;
-                return { status: "reused" };
+                throw new Error("SESSION_ROTATION_STATE_CHANGED");
             }
 
             sessionCacheToDelete = session.sessionId;
             await tx.authSession.create({
                 data: {
-                    userId: session.user.id,
+                    userId: user.id,
                     sessionId: nextSessionId,
                     familyId: session.familyId,
                     refreshTokenHash: hashRefreshToken(nextRefreshToken),
-                    sessionVersion: session.user.sessionVersion,
+                    sessionVersion: user.sessionVersion,
                     expiresAt,
                     ip: nextIp,
                     userAgent: session.userAgent,
@@ -248,10 +262,10 @@ export async function rotateRefreshSession(
             });
 
             const accessToken = await createAccessToken({
-                userId: session.user.id,
-                role: session.user.role,
+                userId: user.id,
+                role: user.role,
                 sessionId: nextSessionId,
-                sessionVersion: session.user.sessionVersion,
+                sessionVersion: user.sessionVersion,
             });
 
             return {
@@ -289,27 +303,29 @@ export async function revokeSession(sessionId: string): Promise<void> {
     await deleteSessionCache(sessionId);
 }
 
+/**
+ * Signs out the device that holds this token. The whole family is revoked so a
+ * refresh that commits just before the logout cannot leave its successor usable.
+ */
 export async function revokeRefreshSession(refreshToken: string): Promise<void> {
     const session = await prisma.authSession.findUnique({
         where: {
             refreshTokenHash: hashRefreshToken(refreshToken),
         },
         select: {
-            sessionId: true,
+            familyId: true,
         },
     });
+    if (!session) return;
 
     await prisma.authSession.updateMany({
         where: {
-            refreshTokenHash: hashRefreshToken(refreshToken),
+            familyId: session.familyId,
             revokedAt: null,
         },
         data: { revokedAt: new Date() },
     });
-
-    if (session) {
-        await deleteSessionCache(session.sessionId);
-    }
+    await deleteFamilySessionCache(session.familyId);
 }
 
 export async function revokeAllUserSessions(userId: number): Promise<void> {

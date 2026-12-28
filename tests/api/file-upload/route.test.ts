@@ -266,11 +266,15 @@ describe("file upload route resource guards", () => {
         expect(mockedReserveStorageQuota).toHaveBeenCalledOnce();
         if (phase !== "completion") {
             expect(response.status).toBe(phase === "cache" || phase === "audit" ? 200 : phase === "unknown" ? 503 : 500);
+            expect(response.headers.get("Idempotency-Outcome")).toBe(
+                response.ok ? null : "STORAGE_COMMIT_UNKNOWN",
+            );
             expect(unlink).not.toHaveBeenCalled();
             expect(mockedFailUploadIdempotency).not.toHaveBeenCalled();
             return;
         }
         expect(response.status).toBe(500);
+        expect(response.headers.get("Idempotency-Outcome")).toBe("IDEMPOTENCY_FAILED");
         expect(unlink).toHaveBeenCalledWith(expect.stringContaining("attachments/"));
         expect(mockedFailUploadIdempotency).toHaveBeenCalledWith(
             BigInt(1),

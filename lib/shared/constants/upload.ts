@@ -22,6 +22,8 @@ export const FILE_UPLOAD = {
     RETRY_MAX_ATTEMPTS: 3,
     RETRY_BASE_DELAY_MS: 500,
     RETRY_MAX_DELAY_MS: 4_000,
+    /** A longer Retry-After ends the automatic retries instead of freezing the form. */
+    RETRY_AFTER_MAX_MS: 10_000,
 } as const;
 
 export const SIGNATURE_UPLOAD = {

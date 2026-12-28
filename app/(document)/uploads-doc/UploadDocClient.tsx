@@ -4,6 +4,8 @@ import { UploadHeader } from "@/app/(document)/components/upload-form/UploadHead
 import { ProjectList } from "@/app/(document)/components/upload-form/ProjectList";
 import { UploadArea } from "@/app/(document)/components/upload-form/UploadArea";
 import { useUploadDoc } from "@/app/(document)/hooks/useUploadDoc";
+import { OperationRecoveryNotice } from "@/components/OperationRecoveryNotice";
+import { ROUTES } from "@/lib/shared/constants";
 
 export default function UploadDocClient(): React.JSX.Element {
     const {
@@ -21,6 +23,7 @@ export default function UploadDocClient(): React.JSX.Element {
         handleDragOver,
         handleDrop,
         handleUpload,
+        recovery,
         setSelectedFile,
     } = useUploadDoc();
 
@@ -55,6 +58,13 @@ export default function UploadDocClient(): React.JSX.Element {
                                     onDrop={handleDrop}
                                     onUpload={handleUpload}
                                     onClearFile={() => setSelectedFile(null)}
+                                />
+                                <OperationRecoveryNotice
+                                    {...recovery}
+                                    check={{
+                                        label: "เปิดรายการเอกสารในแท็บใหม่",
+                                        href: ROUTES.DASHBOARD,
+                                    }}
                                 />
                             </div>
                         </div>

@@ -98,7 +98,7 @@ workerSelectable นับแถวที่เข้าเงื่อนไข
 
 ### การประเมิน replay
 
-รายการ completed ที่ขาด request hash จะชน payload mismatch ภายใต้กติกาปัจจุบัน แม้เป็นประวัติเก่าที่ถูกต้องในขณะนั้น knownNonReplayable รวมกรณีนี้และกรณีขาด response status, body ไม่ใช่ object หรือพบ key storagePath/filePath ใน object หรือ array ซ้อนกันแม้ค่าเป็น null ส่วน recovery ระบุเงื่อนไขที่ต้องตรวจสอบการกู้คืน structurallyEligible หมายถึงโครงสร้างผ่านเท่านั้น ยังไม่ได้เทียบ hash กับคำขอจริงและ resource อาจหายได้ ดู replayUnknown เมื่อไม่รู้จักชนิดเอกสาร ห้ามลบ idempotency เก่าอัตโนมัติ
+รายการ completed ที่ขาด request hash จะชน payload mismatch ภายใต้กติกาปัจจุบัน แม้เป็นประวัติเก่าที่ถูกต้องในขณะนั้น malformedRequestHash คือ hash ที่มีค่าแต่ไม่ใช่เลขฐานสิบหกตัวพิมพ์เล็ก 64 ตัว ซึ่งชน payload mismatch เสมอและแยกจาก legacyHashAbsent knownNonReplayable รวมทั้งสองกรณีนี้และกรณีขาด response status, body ไม่ใช่ object หรือพบ key storagePath/filePath ใน object หรือ array ซ้อนกันแม้ค่าเป็น null ส่วน recovery ระบุเงื่อนไขที่ต้องตรวจสอบการกู้คืน structurallyEligible หมายถึงโครงสร้างผ่านเท่านั้น ยังไม่ได้เทียบ hash กับคำขอจริงและ resource อาจหายได้ ดู replayUnknown เมื่อไม่รู้จักชนิดเอกสาร ห้ามลบ idempotency เก่าอัตโนมัติ
 
 D09 และ D13 นับ findingCount ต่อบัญชีและต่อรายการตามลำดับ เหตุใน metrics อาจซ้อนกันได้ samples ว่างไม่ได้ยืนยันว่าไม่มีเหตุ ห้ามปรับ counter อัตโนมัติ และห้ามใช้ผล INCOMPLETE สั่ง repair หรือ backfill
 

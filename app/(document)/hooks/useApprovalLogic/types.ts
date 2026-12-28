@@ -1,6 +1,7 @@
 "use client";
 
 import { type ChangeEvent, type FormEvent } from "react";
+import type { OperationRecovery } from "@/components/OperationRecoveryNotice";
 import { type Session } from "@/lib/server/auth/types";
 import { type ApprovalData } from "@/config/initialData";
 
@@ -13,6 +14,7 @@ export interface UseApprovalLogicProps {
     setFormData: React.Dispatch<React.SetStateAction<ApprovalData>>;
     session: Session | null;
     projectId: string;
+    isSubmitting: boolean;
     setMessage: (message: string | null) => void;
     setIsError: (isError: boolean) => void;
     setIsSubmitting: (isSubmitting: boolean) => void;
@@ -38,6 +40,7 @@ export interface UseApprovalLogicReturn {
     handleAttachmentFilesChange: (e: ChangeEvent<HTMLInputElement>) => void;
     removeAttachmentFile: (index: number) => void;
     handleApprovalSubmit: (e: FormEvent<HTMLFormElement>) => Promise<void>;
+    recovery: OperationRecovery;
     getPreviewError: () => string | null;
 }
 
@@ -65,10 +68,29 @@ export interface UseFileUploadProps {
     projectId: string;
 }
 
-export interface UseFormSubmitProps extends UseApprovalLogicProps {
+export interface UseFileUploadReturn {
+    /**
+     * Uploads what is not confirmed yet and returns the IDs in file order. It
+     * stops early, with fewer IDs, once isCurrent returns false.
+     */
+    uploadAttachmentFiles: (
+        files: File[],
+        isCurrent: () => boolean,
+    ) => Promise<string[]>;
+    /** True when an upload of this form is, or may be, stored. */
+    hasStoredAttachments: () => boolean;
+    /** Marks files that a created, or possibly created, document uses. */
+    adoptAttachmentFiles: (files: File[]) => void;
+    /**
+     * Forgets this account's other files of the project and deletes those that
+     * nothing can be using.
+     */
+    discardAttachmentsExcept: (files: File[]) => Promise<void>;
+}
+
+export interface UseFormSubmitProps
+    extends UseApprovalLogicProps, UseFileUploadReturn {
     signatureFile: File | null;
     signatureCanvasData: string | null;
     attachmentFiles: File[];
-    uploadAttachmentFiles: (files: File[]) => Promise<string[]>;
-    cleanupUploadedFiles: (fileIds: string[]) => Promise<void>;
 }

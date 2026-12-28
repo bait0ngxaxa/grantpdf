@@ -65,7 +65,7 @@ export function useDocumentForm<T extends object>({
     }, [resetProjectNameEdit, resetFields]);
 
     // Form submit
-    const { handleSubmit } = useFormSubmit({
+    const { handleSubmit, recovery } = useFormSubmit({
         session,
         formData,
         apiEndpoint,
@@ -73,6 +73,7 @@ export function useDocumentForm<T extends object>({
         projectId,
         prepareFormData,
         onSuccess,
+        isSubmitting,
         setIsSubmitting,
         setMessage,
         setIsError,
@@ -100,6 +101,7 @@ export function useDocumentForm<T extends object>({
         handleChange,
         handleSubmit,
         isDirty,
+        recovery,
 
         // Utilities
         resetForm,
