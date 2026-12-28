@@ -514,6 +514,20 @@ it("marks legacy replay as blocked independently of response and resource checks
     expect(c.D13.metrics).toMatchObject({ hashMismatchExpected: 1, knownNonReplayable: 1 });
     expect(c.D13.severity).toBe("MEDIUM");
 });
+it("reports a malformed hash once, apart from absent and eligible hashes", async () => {
+    const row = { status: "completed", kind: "tor", resource: "user_file", hasId: true, fileId: 1 };
+    const { c } = await fixtureChecks([], {
+        JSON_CONTAINS_PATH: [
+            { ...row, id: 1n, malformedHash: true },
+            { ...row, id: 2n, malformedHash: true, unsafeBody: true },
+            { ...row, id: 3n },
+        ],
+    });
+    expect(c.D13.metrics).toEqual({
+        malformedRequestHash: 2, unsafeResponse: 1, knownNonReplayable: 2, structurallyEligible: 1,
+    });
+    expect(c.D13).toMatchObject({ findingCount: 2, severity: "HIGH" });
+});
 
 it("distinguishes a new admission from a stale manual review", async () => {
     const row = { ...crossFile("deleting", false), uploader: "active", attempts: 0, scheduled: false, failed: true };

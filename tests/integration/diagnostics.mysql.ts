@@ -414,6 +414,17 @@ it("identifies recursive forbidden keys without fetching bodies or counting one 
             ],
             { requestHash: null, responseStatus: null, resourceId: null },
         ],
+        ...["", "a".repeat(63), "g".repeat(64), "A".repeat(64), "a".repeat(63) + " ", "a".repeat(63) + "\n", "ก".repeat(64)].map(
+            (requestHash): (typeof fixtures)[number] => [{}, ["malformedRequestHash"], { requestHash }],
+        ),
+        [{ filePath: "x" }, ["malformedRequestHash", "unsafeResponse"], { requestHash: "short" }],
+        [
+            {},
+            ["malformedRequestHash", "missingLease"],
+            { requestHash: "short", status: "processing", resourceType: null, resourceId: null },
+        ],
+        [{}, ["malformedRequestHash", "failed.tor"], { requestHash: "short", status: "failed", resourceType: null, resourceId: null }],
+        [{}, ["malformedRequestHash", "recovery"], { requestHash: "short", status: "recovery_required" }],
     ];
     const ids: string[] = [];
     for (const [index, [responseBody, , override]] of fixtures.entries()) {
@@ -437,11 +448,14 @@ it("identifies recursive forbidden keys without fetching bodies or counting one 
     }
     const result = inspect(["--sample-limit=100"]).D13;
     expect(result.severity).toBe("HIGH");
-    expect(result.findingCount - before.findingCount).toBe(14);
+    expect(result.findingCount - before.findingCount).toBe(25);
     expect(
         Number(result.metrics.knownNonReplayable) - Number(before.metrics.knownNonReplayable ?? 0),
-    ).toBe(12);
+    ).toBe(20);
     expect(result.metrics.structurallyEligible).toBe(3);
+    expect(result.metrics.malformedRequestHash).toBe(11);
+    expect(result.metrics.legacyHashAbsent).toBe(Number(before.metrics.legacyHashAbsent ?? 0) + 2);
+    expect(JSON.stringify(result)).not.toMatch(/a{16}|g{16}|A{16}|ก{16}|short/);
     for (const [index, [, reasons]] of fixtures.entries()) {
         expect(result.samples.find((s) => s.recordId === ids[index])?.reasons ?? []).toEqual(
             reasons,
