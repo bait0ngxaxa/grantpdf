@@ -1,6 +1,6 @@
+import { writeFile } from "node:fs/promises";
+import { removeOwnedFile, stageFile, type OwnedFile } from "@/lib/server/storage/ownedFile";
 import { createHash } from "node:crypto";
-import { createWriteStream } from "node:fs";
-import { unlink } from "node:fs/promises";
 import { Readable, Transform, type TransformCallback } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileTypeStream } from "file-type";
@@ -29,6 +29,7 @@ class HashingTransform extends Transform {
 }
 
 export interface StreamedFileMetadata {
+    staged: OwnedFile;
     contentHash: string;
     detectedMime: string | undefined;
     officeStructure?: OfficeOpenXmlValidationResult;
@@ -48,24 +49,23 @@ export async function streamFileToPath(
     );
     const hashingStream = new HashingTransform();
 
+    const staged = await stageFile(destinationPath, async handle => {
+        await pipeline(nodeDetectionStream, hashingStream, async chunks => {
+            await writeFile(handle, chunks);
+        });
+    });
     try {
-        await pipeline(
-            nodeDetectionStream,
-            hashingStream,
-            createWriteStream(destinationPath, { flags: "wx" }),
-        );
-    } catch (error: unknown) {
-        await unlink(destinationPath).catch(() => undefined);
+        const officeStructure = isOfficeOpenXmlExtension(file.name)
+            ? await validateOfficeOpenXmlFile(destinationPath, file.name)
+            : undefined;
+        return {
+            staged,
+            contentHash: hashingStream.getDigest(),
+            detectedMime,
+            ...(officeStructure ? { officeStructure } : {}),
+        };
+    } catch (error) {
+        await removeOwnedFile(staged);
         throw error;
     }
-
-    const officeStructure = isOfficeOpenXmlExtension(file.name)
-        ? await validateOfficeOpenXmlFile(destinationPath, file.name)
-        : undefined;
-
-    return {
-        contentHash: hashingStream.getDigest(),
-        detectedMime,
-        ...(officeStructure ? { officeStructure } : {}),
-    };
 }

@@ -1,5 +1,4 @@
 import { prisma } from "@/lib/server/db";
-import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
 import { FILE_DELETION_STATUS } from "@/lib/shared/constants";
 import { buildAccessibleUserFileWhere } from "@/lib/services/projectService/fileAccess";
 import type { AdminDocumentFile } from "@/type/models";
@@ -194,6 +193,7 @@ export async function getFileForDeletion(
             userId: true,
             deletionStatus: true,
             attachmentFiles: {
+                take: 101,
                 select: {
                     filePath: true,
                     fileSize: true,
@@ -212,97 +212,4 @@ export async function getFileForDeletion(
         deletionStatus: file.deletionStatus,
         attachmentFiles: file.attachmentFiles,
     };
-}
-
-export async function markFileDeleting(id: number): Promise<boolean> {
-    const result = await prisma.userFile.updateMany({
-        where: {
-            id,
-            deletionStatus: {
-                in: [
-                    FILE_DELETION_STATUS.ACTIVE,
-                    FILE_DELETION_STATUS.DELETING,
-                ],
-            },
-        },
-        data: {
-            deletionStatus: FILE_DELETION_STATUS.DELETING,
-            deletionNextAttemptAt: null,
-        },
-    });
-
-    return result.count > 0;
-}
-
-export async function markUserFilesDeleting(userId: number): Promise<number> {
-    const result = await prisma.userFile.updateMany({
-        where: {
-            userId,
-            deletionStatus: FILE_DELETION_STATUS.ACTIVE,
-        },
-        data: {
-            deletionStatus: FILE_DELETION_STATUS.DELETING,
-            deletionNextAttemptAt: null,
-        },
-    });
-
-    return result.count;
-}
-
-export async function markFileDeleted(
-    id: number,
-    userId: number,
-): Promise<boolean> {
-    const deleted = await prisma.$transaction(async (tx) => {
-        const file = await tx.userFile.findFirst({
-            where: {
-                id,
-                deletionStatus: FILE_DELETION_STATUS.DELETING,
-            },
-            select: {
-                fileSize: true,
-                attachmentFiles: { select: { fileSize: true } },
-            },
-        });
-        if (!file) return false;
-
-        const result = await tx.userFile.updateMany({
-            where: { id, deletionStatus: FILE_DELETION_STATUS.DELETING },
-            data: {
-                deletionStatus: FILE_DELETION_STATUS.DELETED,
-                deletionNextAttemptAt: null,
-                deletionLastError: null,
-            },
-        });
-        if (result.count !== 1) return false;
-
-        const attachmentBytes = file.attachmentFiles.reduce(
-            (total, attachment) => total + BigInt(attachment.fileSize),
-            BigInt(0),
-        );
-        const reservedBytes = file.fileSize + attachmentBytes;
-
-        if (reservedBytes > BigInt(0)) {
-            const released = await tx.user.updateMany({
-                where: {
-                    id: userId,
-                    storageUsedBytes: { gte: reservedBytes },
-                },
-                data: {
-                    storageUsedBytes: { decrement: reservedBytes },
-                },
-            });
-            if (released.count !== 1) {
-                throw new Error("STORAGE_QUOTA_RELEASE_FAILED");
-            }
-        }
-
-        return true;
-    });
-
-    if (deleted) {
-        await invalidateDashboardStats([userId]);
-    }
-
-    return deleted;
 }

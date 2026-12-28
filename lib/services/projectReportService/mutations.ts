@@ -1,3 +1,4 @@
+import { lockFileAccess, persistStorage } from "@/lib/services/filePersistence";
 import { REPORT_STATUS, STORAGE_QUOTA } from "@/lib/shared/constants";
 import { prisma } from "@/lib/server/db";
 import { publicApiError } from "@/lib/shared/http/apiError";
@@ -65,7 +66,8 @@ export async function createProjectReportWithFile({
     note,
     idempotency,
 }: CreateProjectReportParams): Promise<ProjectReport> {
-    const report = await prisma.$transaction(async (tx) => {
+    const report = await persistStorage(async (tx) => {
+        await lockFileAccess(tx, userId, projectId);
         const hasStorageQuota = await reserveStorageQuota(
             userId,
             fileSize,

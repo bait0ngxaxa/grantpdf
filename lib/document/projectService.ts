@@ -1,3 +1,4 @@
+import { lockFileAccess, persistStorage, StorageCommitUnknown } from "@/lib/services/filePersistence";
 import { NextResponse } from "next/server";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
@@ -220,7 +221,7 @@ export async function withDocumentProjectCompensation<T>(
     try {
         return await operation();
     } catch (error: unknown) {
-        await compensateCreatedProject(resolution, userId);
+        if (!(error instanceof StorageCommitUnknown)) await compensateCreatedProject(resolution, userId);
         throw error;
     }
 }
@@ -263,6 +264,7 @@ export async function createUserFileRecord(
     const persist = async (
         tx: Prisma.TransactionClient,
     ): Promise<{ id: number }> => {
+        await lockFileAccess(tx, input.userId, input.projectId);
         const hasStorageQuota = await reserveStorageQuota(
             input.userId,
             input.fileSize,
@@ -293,7 +295,7 @@ export async function createUserFileRecord(
 
     if (input.transaction) return persist(input.transaction);
 
-    const userFile = await prisma.$transaction(persist);
-    await invalidateDashboardStats([input.userId]);
+    const userFile = await persistStorage(persist);
+    await invalidateDashboardStats([input.userId]).catch(() => console.error("FILE_CACHE_FAILED"));
     return userFile;
 }

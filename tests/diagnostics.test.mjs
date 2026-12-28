@@ -514,3 +514,67 @@ it("marks legacy replay as blocked independently of response and resource checks
     expect(c.D13.metrics).toMatchObject({ hashMismatchExpected: 1, knownNonReplayable: 1 });
     expect(c.D13.severity).toBe("MEDIUM");
 });
+
+it("distinguishes a new admission from a stale manual review", async () => {
+    const row = { ...crossFile("deleting", false), uploader: "active", attempts: 0, scheduled: false, failed: true };
+    const { c } = await fixtureChecks([], { "t.downloadStatus": [
+        { ...row, marker: "admitted" },
+        { ...row, id: 2, marker: "review", attempts: 1, stale: true },
+    ] });
+    expect(c.D05.metrics.retryMetadata).toBeUndefined();
+    expect(c.D05.metrics.eligibleForRetry).toBeUndefined();
+    expect(c.D05.metrics.manualReviewRequired).toBe(1);
+});
+
+const deletionRows = [
+    // marker, attempts, schedule, stale, state, expected metric, worker selection
+    ["admitted", 0, null, false, "deleting", "inProgress", false],
+    ["admitted", 0, null, true, "deleting", "stale", true],
+    ["retry", 1, "future", false, "deleting", "backoff", false],
+    ["retry", 1, "past", false, "deleting", "retryDue", true],
+    ["review", 1, null, true, "deleting", "manualReviewRequired", false],
+    ["review", 0, null, true, "deleting", "manualReviewRequired", false],
+    ["retention", 0, "future", true, "deleting", "lifecycleDeferred", false],
+    ["retention", 1, "past", false, "deleting", "revalidationDue", true],
+    ["none", 0, null, true, "deleting", "unverifiedAdmission", true],
+    ["legacy", 1, "past", false, "deleting", "unverifiedAdmission", true],
+    ["unknown", 0, null, false, "deleting", "unknownMarker", false],
+    ["retry", -1, "future", false, "deleting", "negativeAttempts", false],
+    ["retry", 1, null, true, "deleting", "retryMetadata", true],
+    ["admitted", 0, null, false, "active", "unexpectedRetry", false],
+    ["none", 3, null, true, "deleted", null, false],
+    ["review", 1, "past", true, "deleting", "retryMetadata", false],
+    ["retention", 0, null, true, "deleting", "retryMetadata", true],
+].map(([marker, attempts, schedule, stale, state, metric, selectable], index) => ({
+    row: { ...crossFile(state, false), uploader: "active", id: index + 1,
+        marker, attempts, scheduled: Boolean(schedule), ready: schedule === "past", stale },
+    metric, selectable,
+}));
+
+it.each(deletionRows)("D05 classifies $row.marker as $metric", async ({ row, metric, selectable }) => {
+    const { c } = await fixtureChecks([], { "t.downloadStatus": [row] });
+    const check = c.D05;
+    if (metric) expect(check.metrics[metric]).toBe(1);
+    expect(Boolean(check.metrics.workerSelectable)).toBe(selectable);
+    if (!metric || ["inProgress", "lifecycleDeferred", "backoff"].includes(metric))
+        expect(check.findingCount).toBe(0);
+    if (row.marker === "review") {
+        expect(check.metrics.manualReviewRequired).toBe(1);
+        expect(check.metrics.eligibleForRetry).toBeUndefined();
+        expect(check.metrics.stale).toBeUndefined();
+    }
+});
+
+it.each([0, 10])("retains aggregate D05 evidence with sample limit %d", async limit => {
+    const { c, report } = await fixtureChecks(["--sample-limit=" + limit], {
+        "t.downloadStatus": deletionRows.map(({ row }) => row),
+    });
+    expect(c.D05.metrics).toMatchObject({
+        admitted: 2, manualReviewRequired: 3, unverifiedAdmission: 3, unknownMarker: 1,
+        lifecycleDeferred: 1, eligibleForRetry: 3, workerSelectable: 7, revalidationDue: 1,
+    });
+    expect(c.D05.severity).toBe("HIGH");
+    expect(c.D05.samples.length).toBeLessThanOrEqual(limit);
+    expect(report.exitCode).toBe(1);
+    for (const format of ["text", "json"]) expect(render(report, format)).toContain("manualReviewRequired");
+});

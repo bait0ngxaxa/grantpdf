@@ -1,3 +1,5 @@
+vi.mock("@/lib/server/storage/ownedFile", () => ({ copyToStage: mocks.copyFile, removeOwnedFile: mocks.unlink }));
+vi.mock("@/lib/server/storage/publish", () => ({ publishFile: mocks.rename }));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Prisma } from "@prisma/client";
 import type * as DocumentModule from "@/lib/document";
@@ -102,7 +104,7 @@ vi.mock("@/lib/server/storage", () => ({
 }));
 
 vi.mock("@/lib/services/dashboardStatsCache", () => ({
-    invalidateDashboardStats: vi.fn(),
+    invalidateDashboardStats: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("@/lib/services/notificationEventService", () => ({
@@ -142,8 +144,8 @@ describe("approval handler attachment storage", () => {
             },
         ] as never);
         mocks.stat.mockResolvedValue({ size: 128 } as never);
-        mocks.copyFile.mockResolvedValue(undefined);
-        mocks.rename.mockResolvedValue(undefined);
+        mocks.copyFile.mockImplementation(async (_source, temp) => temp);
+        mocks.rename.mockImplementation(async (_source, dest) => dest);
         mocks.unlink.mockResolvedValue(undefined);
         mocks.reserveStorageQuota.mockResolvedValue(true);
         mocks.userFileCreate.mockImplementation(
@@ -155,6 +157,8 @@ describe("approval handler attachment storage", () => {
         mocks.attachmentCreateMany.mockResolvedValue({ count: 1 });
         mockedTransaction.mockImplementation(async (callback) =>
             callback({
+                $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
+                project: { findUnique: vi.fn().mockResolvedValue({ userId: 7 }) },
                 userFile: { create: mocks.userFileCreate },
                 attachmentFile: { createMany: mocks.attachmentCreateMany },
             } as never),
@@ -289,5 +293,11 @@ describe("approval handler attachment storage", () => {
             "storage/tmp/tmp_copied-source.pdf",
         );
         expect(mockedTransaction).not.toHaveBeenCalled();
+    });
+
+    it("cleans only copied attachments when attachment insert fails", async () => {
+        mocks.attachmentCreateMany.mockRejectedValueOnce(new Error("INSERT_FAILED"));
+        await expect(handleApprovalGeneration(createFormData(), 1)).rejects.toThrow("INSERT_FAILED");
+        expect(mocks.unlink).toHaveBeenCalledExactlyOnceWith("storage/attachments/copied-source.pdf");
     });
 });

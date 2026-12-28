@@ -1,6 +1,8 @@
+import { publishFile } from "@/lib/server/storage/publish";
+import { StorageCommitUnknown } from "@/lib/services/filePersistence";
 import { type NextRequest, NextResponse } from "next/server";
 import path from "path";
-import { rename, unlink } from "fs/promises";
+import { removeOwnedFile, type OwnedFile } from "@/lib/server/storage/ownedFile";
 import { v4 as uuidv4 } from "uuid";
 import { isGuardError, requireUserSession } from "@/lib/server/auth/guards";
 import { prisma } from "@/lib/server/db";
@@ -108,7 +110,7 @@ function validateReportFile(file: File): string | null {
 async function persistReportFile(file: File): Promise<{
     fileExtension: string;
     relativeStoragePath: string;
-    finalFilePath: string;
+    published: OwnedFile;
 }> {
     const uniqueFileName = generateUniqueFilename(file.name);
     const tempFileName = `tmp_${uuidv4()}_${uniqueFileName}`;
@@ -118,10 +120,11 @@ async function persistReportFile(file: File): Promise<{
 
     const tempFilePath = getStoragePath("tmp", tempFileName);
     const finalFilePath = getStoragePath("reports", uniqueFileName);
-    let movedToFinalPath = false;
+    let staged: OwnedFile | null = null;
 
     try {
         const streamedFile = await streamFileToPath(file, tempFilePath);
+        staged = streamedFile.staged;
         const mimeValidation = validateDetectedFileMime(
             file.name,
             streamedFile.detectedMime,
@@ -134,17 +137,17 @@ async function persistReportFile(file: File): Promise<{
             );
         }
 
-        await rename(tempFilePath, finalFilePath);
-        movedToFinalPath = true;
+        const published = await publishFile(staged, finalFilePath);
+        staged = null;
 
         return {
             fileExtension: path.extname(file.name).substring(1).toLowerCase(),
             relativeStoragePath: getRelativeStoragePath("reports", uniqueFileName),
-            finalFilePath,
+            published,
         };
     } finally {
-        if (!movedToFinalPath) {
-            await unlink(tempFilePath).catch(() => undefined);
+        if (staged) {
+            await removeOwnedFile(staged);
         }
     }
 }
@@ -172,7 +175,8 @@ export async function POST(
     req: NextRequest,
     context: RouteContext,
 ): Promise<NextResponse> {
-    let finalFilePath: string | null = null;
+    let committed = false;
+    let published: OwnedFile | null = null;
     let idempotencyRecordId: bigint | null = null;
     let idempotencyLeaseToken = "";
     let stopHeartbeat: (() => void) | null = null;
@@ -256,7 +260,7 @@ export async function POST(
         };
 
         const storedFile = await persistReportFile(fileEntry);
-        finalFilePath = storedFile.finalFilePath;
+        published = storedFile.published;
         const report = await createProjectReportWithFile({
             userId: guard.userId,
             projectId,
@@ -268,15 +272,20 @@ export async function POST(
             note: parsed.data.note,
             idempotency: idempotencyContext,
         });
+        committed = true;
 
-        const auditContext = buildAuditContext(guard.session, req);
-        logAudit("PROJECT_REPORT_SUBMIT", auditContext.actorUserId, {
-            userEmail: auditContext.actorEmail,
-            ip: auditContext.ip,
-            userAgent: auditContext.userAgent,
-            requestId: auditContext.requestId,
-            details: { projectId: projectId.toString(), reportId: report.id },
-        });
+        try {
+            const auditContext = buildAuditContext(guard.session, req);
+            logAudit("PROJECT_REPORT_SUBMIT", auditContext.actorUserId, {
+                userEmail: auditContext.actorEmail,
+                ip: auditContext.ip,
+                userAgent: auditContext.userAgent,
+                requestId: auditContext.requestId,
+                details: { projectId: projectId.toString(), reportId: report.id },
+            });
+        } catch {
+            console.error("STORAGE_POST_COMMIT_AUDIT_FAILED");
+        }
 
         const responseBody = {
             success: true,
@@ -289,8 +298,11 @@ export async function POST(
             { headers: rateLimitResult.headers },
         );
     } catch (error) {
-        if (finalFilePath) {
-            await unlink(finalFilePath).catch(() => undefined);
+        if (committed || error instanceof StorageCommitUnknown) {
+            return publicErrorResponse(error, "ไม่สามารถยืนยันผลได้ กรุณาตรวจสอบรายการ");
+        }
+        if (published) {
+            await removeOwnedFile(published);
         }
         if (idempotencyRecordId !== null) {
             await failUploadIdempotency(
@@ -317,7 +329,7 @@ export async function POST(
                 });
             });
         }
-        console.error("Error submitting project report:", error);
+        console.error("REPORT_SUBMISSION_FAILED");
         return publicErrorResponse(error, "ไม่สามารถส่งรายงานโครงการได้");
     } finally {
         stopHeartbeat?.();

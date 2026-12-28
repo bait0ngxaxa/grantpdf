@@ -21,10 +21,13 @@ export {
     fileExists,
     getFileById,
     getFileForDeletion,
+} from "./queries";
+
+export {
     markFileDeleting,
     markUserFilesDeleting,
     markFileDeleted,
-} from "./queries";
+} from "./admission";
 
 export { removeStoredFilePaths } from "./deletionStorage";
 export { scheduleFileDeletionRetry } from "./deletionRetry";

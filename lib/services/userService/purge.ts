@@ -1,3 +1,5 @@
+import { lockStorageUser } from "../fileService/admission";
+import { DeletionBlocked } from "../fileService/deletionState";
 import { prisma } from "@/lib/server/db";
 import { toPrismaJsonValue } from "@/lib/server/audit/auditUtils";
 import {
@@ -67,6 +69,8 @@ async function hardDeleteUserIfReady(
     now: Date,
 ): Promise<boolean> {
     const deleted = await prisma.$transaction(async (tx) => {
+        await lockStorageUser(tx, userId);
+        await tx.$queryRaw`SELECT id FROM Project WHERE userId = ${userId} ORDER BY id FOR UPDATE`;
         const result = await tx.user.deleteMany({
             where: {
                 id: userId,
@@ -80,7 +84,8 @@ async function hardDeleteUserIfReady(
                         },
                     },
                 },
-                ...buildNoSharedProjectDataWhere(userId),
+                storageUsedBytes: BigInt(0),
+                AND: buildNoSharedProjectDataWhere(userId),
             },
         });
         if (result.count !== 1) return false;
@@ -103,10 +108,22 @@ async function hardDeleteUserIfReady(
     return deleted;
 }
 
+const lastWarning = new Map<number, { reason: string; at: number }>();
+
+function shouldWarn(userId: number, reason: string): boolean {
+    const previous = lastWarning.get(userId);
+    const at = Date.now();
+    if (previous?.reason === reason && at - previous.at < 3600000) return false;
+    if (lastWarning.size >= MAX_PURGE_LIMIT) lastWarning.clear();
+    lastWarning.set(userId, { reason, at });
+    return true;
+}
+
 function logSharedProjectBlocker(
     userId: number,
     blockers: UserPurgeBlockers,
 ): void {
+    if (!shouldWarn(userId, JSON.stringify(blockers))) return;
     console.warn("User purge blocked by shared project data", {
         userId,
         projectIds: blockers.projectIds,
@@ -118,6 +135,7 @@ function logSharedProjectBlocker(
 
 async function purgeOneUser(
     userId: number,
+    frozenTime: Date | undefined,
     now: Date,
 ): Promise<UserPurgeOutcome> {
     const blockers = await findUserPurgeBlockers(userId);
@@ -126,10 +144,18 @@ async function purgeOneUser(
         return USER_PURGE_OUTCOME.BLOCKED_BY_SHARED_PROJECT;
     }
 
-    await markUserFilesDeleting(userId);
+    try {
+        await markUserFilesDeleting(userId, now);
+    } catch (error) {
+        if (!(error instanceof DeletionBlocked)) throw error;
+        if (shouldWarn(userId, error.message)) {
+            console.warn("USER_PURGE_BLOCKED", { userId, reason: error.message });
+        }
+        return USER_PURGE_OUTCOME.BLOCKED_BY_SHARED_PROJECT;
+    }
     await reconcileDeletingFiles({
         userId,
-        now,
+        now: frozenTime,
         limit: PURGE_FILE_BATCH_LIMIT,
     });
 
@@ -158,7 +184,7 @@ export async function purgeDeletedUsers(
 
     for (const user of users) {
         try {
-            const outcome = await purgeOneUser(user.id, now);
+            const outcome = await purgeOneUser(user.id, options.now, now);
             if (outcome === USER_PURGE_OUTCOME.PURGED) {
                 purgedUserIds.push(user.id);
             } else if (
@@ -168,9 +194,9 @@ export async function purgeDeletedUsers(
             } else {
                 waitingForFiles += 1;
             }
-        } catch (error: unknown) {
+        } catch {
             failed += 1;
-            console.error("User purge failed:", { userId: user.id, error });
+            console.error("USER_PURGE_FAILED", { userId: user.id });
         }
     }
 

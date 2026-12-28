@@ -256,6 +256,7 @@ describe("project reports POST route resource guards", () => {
             (type, fileName) => `storage/${type}/${fileName}`,
         );
         mockedStreamFileToPath.mockResolvedValue({
+            staged: { path: "tmp/owned", dev: BigInt(1), ino: BigInt(1) },
             contentHash: "content-hash",
             detectedMime: "application/pdf",
         });

@@ -1,3 +1,6 @@
+import { Prisma } from "@prisma/client";
+import { publicApiError } from "@/lib/shared/http/apiError";
+import { StorageCommitUnknown } from "@/lib/services/filePersistence";
 import type { DocumentIdempotencyContext } from "@/lib/document";
 import { NextResponse } from "next/server";
 import fs from "fs/promises";
@@ -418,7 +421,15 @@ export async function handleApprovalGeneration(
                         }
 
                         if (copiedAttachments.files.length > 0) {
-                            await tx.attachmentFile.createMany({
+                            const sources = await tx.$queryRaw<{ id: number }[]>`
+                                SELECT id FROM UserFile WHERE userId = ${userId}
+                                AND id IN (${Prisma.join(attachmentFileIds)})
+                                AND deletion_status = ${FILE_DELETION_STATUS.ACTIVE}
+                                ORDER BY id FOR UPDATE`;
+                            if (sources.length !== new Set(attachmentFileIds).size) {
+                                throw publicApiError(409, "ไฟล์แนบไม่พร้อมใช้งาน กรุณาเลือกใหม่");
+                            }
+                            const inserted = await tx.attachmentFile.createMany({
                                 data: copiedAttachments.files.map(
                                     (attachmentFile) => ({
                                         fileName:
@@ -430,6 +441,7 @@ export async function handleApprovalGeneration(
                                     }),
                                 ),
                             });
+                            if (inserted.count !== copiedAttachments.files.length) throw new Error("ATTACHMENT_INSERT_FAILED");
                         }
 
                         return savedFile.id;
@@ -439,7 +451,7 @@ export async function handleApprovalGeneration(
             },
         );
     } catch (error: unknown) {
-        await removeCopiedAttachmentFiles(copiedAttachments.paths);
+        if (!(error instanceof StorageCommitUnknown)) await removeCopiedAttachmentFiles(copiedAttachments.paths);
         throw error;
     }
 
@@ -447,7 +459,7 @@ export async function handleApprovalGeneration(
         throw new Error("DOCUMENT_RESOURCE_ID_REQUIRED");
     }
 
-    await invalidateDashboardStats([userId]);
+    await invalidateDashboardStats([userId]).catch(() => console.error("FILE_CACHE_FAILED"));
 
     return buildSuccessResponse(resourceId, projectResolution.project);
 }

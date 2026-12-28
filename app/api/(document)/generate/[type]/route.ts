@@ -1,3 +1,5 @@
+import { StorageCommitUnknown } from "@/lib/services/filePersistence";
+import { isPublicApiError } from "@/lib/shared/http/apiError";
 import { NextResponse } from "next/server";
 import {
     handleDocumentError,
@@ -441,6 +443,10 @@ export async function POST(
             },
         });
     } catch (error) {
+        if (error instanceof StorageCommitUnknown) {
+            return NextResponse.json({ error: error.publicMessage }, { status: error.status });
+        }
+        if (idempotencyCompleted) return handleDocumentError(error);
         if (idempotencyRecordId !== null && idempotencyLeaseToken) {
             await failDocumentIdempotency({
                 recordId: idempotencyRecordId,
@@ -485,6 +491,7 @@ export async function POST(
                 },
             });
         }
+        if (isPublicApiError(error)) return NextResponse.json({ error: error.publicMessage }, { status: error.status });
         return handleDocumentError(error);
     } finally {
         stopHeartbeat?.();

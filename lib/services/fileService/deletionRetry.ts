@@ -1,9 +1,9 @@
+import { deletionTime, type DeletionClock, DeletionBlocked, REVIEW, RETRY, admitted } from "./deletionState";
 import { prisma } from "@/lib/server/db";
 import { FILE_DELETION_STATUS } from "@/lib/shared/constants";
 
 const BASE_RETRY_DELAY_MS = 60 * 1000;
 const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
-const MAX_ERROR_LENGTH = 255;
 
 function getRetryDelayMs(completedAttempts: number): number {
     const exponent = Math.min(Math.max(0, completedAttempts), 10);
@@ -13,15 +13,11 @@ function getRetryDelayMs(completedAttempts: number): number {
     );
 }
 
-function getErrorMessage(error: unknown): string {
-    const message = error instanceof Error ? error.message : "UNKNOWN_ERROR";
-    return message.replace(/\s+/g, " ").slice(0, MAX_ERROR_LENGTH);
-}
-
 export async function scheduleFileDeletionRetry(
     id: number,
     error: unknown,
-    now: Date = new Date(),
+    clock?: DeletionClock,
+    selectedAt?: Date,
 ): Promise<boolean> {
     return prisma.$transaction(async (tx) => {
         const file = await tx.userFile.findFirst({
@@ -29,11 +25,16 @@ export async function scheduleFileDeletionRetry(
                 id,
                 deletionStatus: FILE_DELETION_STATUS.DELETING,
             },
-            select: { deletionAttempts: true },
+            select: { deletionAttempts: true, deletionLastError: true, deletionNextAttemptAt: true },
         });
-        if (!file) return false;
+        const now = deletionTime(clock);
+        // A late failure cannot supersede a schedule newer than its batch.
+        const cutoff = selectedAt && selectedAt < now ? selectedAt : now;
+        if (!file || file.deletionLastError?.startsWith(REVIEW) ||
+            (file.deletionNextAttemptAt && file.deletionNextAttemptAt > cutoff)) return false;
 
-        const nextAttemptAt = new Date(
+        const blocked = error instanceof DeletionBlocked;
+        const nextAttemptAt = blocked ? null : new Date(
             now.getTime() + getRetryDelayMs(file.deletionAttempts),
         );
         const result = await tx.userFile.updateMany({
@@ -41,11 +42,14 @@ export async function scheduleFileDeletionRetry(
                 id,
                 deletionStatus: FILE_DELETION_STATUS.DELETING,
                 deletionAttempts: file.deletionAttempts,
+                deletionLastError: file.deletionLastError,
+                OR: [{ deletionNextAttemptAt: null }, { deletionNextAttemptAt: { lte: cutoff } }],
             },
             data: {
                 deletionAttempts: { increment: 1 },
                 deletionNextAttemptAt: nextAttemptAt,
-                deletionLastError: getErrorMessage(error),
+                deletionLastError: blocked ? REVIEW + error.message :
+                    admitted(file.deletionLastError) ? RETRY : "UNVERIFIED_RETRY",
             },
         });
 

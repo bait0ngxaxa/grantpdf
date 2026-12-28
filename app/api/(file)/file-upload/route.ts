@@ -1,9 +1,11 @@
+import { publishFile } from "@/lib/server/storage/publish";
+import { StorageCommitUnknown, lockFileAccess, persistStorage } from "@/lib/services/filePersistence";
 import { type NextRequest, NextResponse } from "next/server";
 import { getFileResourceUrls } from "@/lib/domain/files";
 import { isGuardError, requireUserSession } from "@/lib/server/auth/guards";
 import { prisma } from "@/lib/server/db";
 import path from "path";
-import { rename, unlink } from "fs/promises";
+import { removeOwnedFile, type OwnedFile } from "@/lib/server/storage/ownedFile";
 import { v4 as uuidv4 } from "uuid";
 import {
     ensureStorageDir,
@@ -68,8 +70,9 @@ const generateUniqueFilename = (originalName: string): string => {
 export async function POST(request: NextRequest): Promise<NextResponse> {
     let idempotencyRecordId: bigint | null = null;
     let idempotencyLeaseToken = "";
-    let tempFilePath: string | null = null;
-    let finalFilePath: string | null = null;
+    let staged: OwnedFile | null = null;
+    let committed = false;
+    let published: OwnedFile | null = null;
     let stopHeartbeat: (() => void) | null = null;
     try {
         const guard = await requireUserSession();
@@ -158,21 +161,23 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
         await ensureStorageDir("tmp");
         await ensureStorageDir("attachments");
-        tempFilePath = getStoragePath("tmp", tempFileName);
-        finalFilePath = getStoragePath("attachments", uniqueFileName);
+        const temporary = getStoragePath("tmp", tempFileName);
+        const destination = getStoragePath("attachments", uniqueFileName);
         const relativeStoragePath = getRelativeStoragePath(
             "attachments",
             uniqueFileName
         );
 
-        const streamedFile = await streamFileToPath(file, tempFilePath);
+        const streamedFile = await streamFileToPath(file, temporary);
+        staged = streamedFile.staged;
         const mimeValidation = validateDetectedFileMime(
             file.name,
             streamedFile.detectedMime,
             streamedFile.officeStructure,
         );
         if (!mimeValidation.valid) {
-            await unlink(tempFilePath).catch(() => undefined);
+            await removeOwnedFile(staged);
+            staged = null;
             return NextResponse.json(
                 {
                     error: mimeValidation.error || "ประเภทไฟล์ไม่ถูกต้อง",
@@ -194,7 +199,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             requestHash,
         );
         if (idempotency.type === "response") {
-            await unlink(tempFilePath).catch(() => undefined);
+            await removeOwnedFile(staged);
+            staged = null;
             return idempotency.response;
         }
         const recordId = idempotency.recordId;
@@ -206,8 +212,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             leaseToken,
         });
 
-        await rename(tempFilePath, finalFilePath);
-        const transactionResult = await prisma.$transaction(async (tx) => {
+        published = await publishFile(staged, destination);
+        staged = null;
+        const transactionResult = await persistStorage(async (tx) => {
+            await lockFileAccess(tx, guard.userId, projectId);
             const hasStorageQuota = await reserveStorageQuota(
                 guard.userId,
                 fileSize,
@@ -262,7 +270,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
             return { createdFile, responseBody };
         });
-        await unlink(tempFilePath).catch(() => undefined);
+        committed = true;
 
         await invalidateDashboardStats([guard.userId]).catch(
             (statsError: unknown) => {
@@ -270,26 +278,33 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             },
         );
 
-        const auditContext = buildAuditContext(guard.session, request);
-        logAudit("FILE_UPLOAD", auditContext.actorUserId, {
-            userEmail: auditContext.actorEmail,
-            ip: auditContext.ip,
-            userAgent: auditContext.userAgent,
-            requestId: auditContext.requestId,
-            details: {
-                fileName: file.name,
-                fileId: transactionResult.createdFile.id.toString(),
-                projectId: projectId.toString(),
-            },
-        });
+        try {
+            const auditContext = buildAuditContext(guard.session, request);
+            logAudit("FILE_UPLOAD", auditContext.actorUserId, {
+                userEmail: auditContext.actorEmail,
+                ip: auditContext.ip,
+                userAgent: auditContext.userAgent,
+                requestId: auditContext.requestId,
+                details: {
+                    fileName: file.name,
+                    fileId: transactionResult.createdFile.id.toString(),
+                    projectId: projectId.toString(),
+                },
+            });
+        } catch {
+            console.error("STORAGE_POST_COMMIT_AUDIT_FAILED");
+        }
 
         return NextResponse.json(transactionResult.responseBody);
     } catch (error) {
-        if (tempFilePath) {
-            await unlink(tempFilePath).catch(() => undefined);
+        if (staged) {
+            await removeOwnedFile(staged);
         }
-        if (finalFilePath) {
-            await unlink(finalFilePath).catch(() => undefined);
+        if (committed || error instanceof StorageCommitUnknown) {
+            return publicErrorResponse(error, "ไม่สามารถยืนยันผลได้ กรุณาตรวจสอบรายการ");
+        }
+        if (published) {
+            await removeOwnedFile(published);
         }
         if (idempotencyRecordId !== null) {
             await failUploadIdempotency(
@@ -313,7 +328,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
                 });
             });
         }
-        console.error("File upload error:", error);
+        console.error("FILE_UPLOAD_FAILED");
         return publicErrorResponse(error, "ไม่สามารถอัปโหลดไฟล์ได้");
     } finally {
         stopHeartbeat?.();

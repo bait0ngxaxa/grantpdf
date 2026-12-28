@@ -1,4 +1,5 @@
-import fs from "fs/promises";
+import { removeOwnedFile, copyToStage, type OwnedFile } from "@/lib/server/storage/ownedFile";
+import { publishFile } from "@/lib/server/storage/publish";
 import {
     ensureStorageDir,
     getFullPathFromStoragePath,
@@ -17,7 +18,7 @@ export interface AttachmentStorageSource {
 
 export interface CopiedAttachmentFiles {
     files: AttachmentStorageSource[];
-    paths: string[];
+    paths: OwnedFile[];
 }
 
 export async function copyAttachmentFiles(
@@ -30,8 +31,7 @@ export async function copyAttachmentFiles(
     await ensureStorageDir("tmp");
     await ensureStorageDir("attachments");
     const copiedFiles: AttachmentStorageSource[] = [];
-    const copiedPaths: string[] = [];
-    const temporaryPaths: string[] = [];
+    const copiedPaths: OwnedFile[] = [];
 
     try {
         for (const file of files) {
@@ -41,38 +41,28 @@ export async function copyAttachmentFiles(
                 "tmp",
                 temporaryFileName,
             );
-            const temporaryRelativePath = getRelativeStoragePath(
-                "tmp",
-                temporaryFileName,
-            );
             const destinationPath = getStoragePath("attachments", fileName);
             const relativePath = getRelativeStoragePath("attachments", fileName);
 
-            copiedPaths.push(relativePath);
-            temporaryPaths.push(temporaryRelativePath);
-            await fs.copyFile(
-                getFullPathFromStoragePath(file.storagePath),
-                temporaryFilePath,
-            );
-            await fs.rename(temporaryFilePath, destinationPath);
+            const staged = await copyToStage(getFullPathFromStoragePath(file.storagePath), temporaryFilePath);
+            try {
+                copiedPaths.push(await publishFile(staged, destinationPath));
+            } catch (error) {
+                await removeOwnedFile(staged);
+                throw error;
+            }
             copiedFiles.push({ ...file, storagePath: relativePath });
         }
 
         return { files: copiedFiles, paths: copiedPaths };
     } catch (error: unknown) {
-        await removeCopiedAttachmentFiles([...copiedPaths, ...temporaryPaths]);
+        await removeCopiedAttachmentFiles(copiedPaths);
         throw error;
     }
 }
 
 export async function removeCopiedAttachmentFiles(
-    paths: string[],
+    paths: OwnedFile[],
 ): Promise<void> {
-    await Promise.all(
-        paths.map(async (storagePath) => {
-            await fs
-                .unlink(getFullPathFromStoragePath(storagePath))
-                .catch(() => undefined);
-        }),
-    );
+    await Promise.all(paths.map(file => removeOwnedFile(file)));
 }

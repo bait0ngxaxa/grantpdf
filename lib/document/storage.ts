@@ -1,6 +1,7 @@
-import fs from "fs/promises";
+import { removeOwnedFile, stageFile, type OwnedFile } from "@/lib/server/storage/ownedFile";
+import { publishFile } from "@/lib/server/storage/publish";
 import type { Prisma } from "@prisma/client";
-import { prisma } from "@/lib/server/db";
+import { persistStorage, StorageCommitUnknown } from "@/lib/services/filePersistence";
 import { generateUniqueFilename } from "./fixThaiwordUtils";
 import {
     ensureStorageDir,
@@ -78,18 +79,14 @@ async function prepareDocumentStorage(): Promise<void> {
 async function writeDocumentToStorage(
     outputBuffer: Uint8Array,
     paths: DocumentStoragePaths,
-): Promise<void> {
-    await fs.writeFile(paths.tempFilePath, Buffer.from(outputBuffer));
-    await fs.rename(paths.tempFilePath, paths.filePath);
-}
-
-async function cleanupDocumentStorage(
-    paths: DocumentStoragePaths,
-    removeFinalFile: boolean,
-): Promise<void> {
-    await fs.unlink(paths.tempFilePath).catch(() => undefined);
-    if (removeFinalFile) {
-        await fs.unlink(paths.filePath).catch(() => undefined);
+    tx?: Prisma.TransactionClient,
+): Promise<OwnedFile> {
+    const staged = await stageFile(paths.tempFilePath, handle => handle.writeFile(outputBuffer));
+    try {
+        return await publishFile(staged, paths.filePath, tx);
+    } catch (error) {
+        await removeOwnedFile(staged);
+        throw error;
     }
 }
 
@@ -126,14 +123,13 @@ export async function saveDocumentToStorage(
 ): Promise<DocumentSaveResult> {
     const paths = createDocumentStoragePaths(fileName, extension);
     await prepareDocumentStorage();
-    let movedToFinalPath = false;
+    let published: OwnedFile | undefined;
     let resourceId: number | null = null;
     try {
-        await writeDocumentToStorage(outputBuffer, paths);
-        movedToFinalPath = true;
+        published = await writeDocumentToStorage(outputBuffer, paths);
 
         if (persistRecord) {
-            await prisma.$transaction(async (tx) => {
+            await persistStorage(async (tx) => {
                 resourceId = await persistDocumentRecord(
                     tx,
                     paths.relativeStoragePath,
@@ -143,7 +139,7 @@ export async function saveDocumentToStorage(
             });
         }
     } catch (error) {
-        await cleanupDocumentStorage(paths, movedToFinalPath);
+        if (published && !(error instanceof StorageCommitUnknown)) await removeOwnedFile(published);
         throw error;
     }
 
@@ -157,7 +153,7 @@ export async function saveDocumentToStorage(
 /**
  * Keeps generated document metadata and idempotency completion in the same DB
  * transaction as caller-provided allocation work. Filesystem writes are
- * compensating operations and are removed when the transaction does not commit.
+ * compensating operations and are removed only on known rollback.
  */
 export async function saveDocumentToStorageInTransaction(
     createOutputBuffer: CreateOutputBufferCallback,
@@ -168,14 +164,13 @@ export async function saveDocumentToStorageInTransaction(
 ): Promise<DocumentSaveResult> {
     const paths = createDocumentStoragePaths(fileName, extension);
     await prepareDocumentStorage();
-    let movedToFinalPath = false;
+    let published: OwnedFile | undefined;
     let resourceId: number | null = null;
 
     try {
-        await prisma.$transaction(async (tx) => {
+        await persistStorage(async (tx) => {
             const outputBuffer = await createOutputBuffer(tx);
-            await writeDocumentToStorage(outputBuffer, paths);
-            movedToFinalPath = true;
+            published = await writeDocumentToStorage(outputBuffer, paths, tx);
             const persistedResourceId = await persistRecord(
                 paths.relativeStoragePath,
                 tx,
@@ -188,7 +183,7 @@ export async function saveDocumentToStorageInTransaction(
             );
         });
     } catch (error) {
-        await cleanupDocumentStorage(paths, movedToFinalPath);
+        if (published && !(error instanceof StorageCommitUnknown)) await removeOwnedFile(published);
         throw error;
     }
 

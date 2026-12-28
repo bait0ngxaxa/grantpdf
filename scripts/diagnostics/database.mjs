@@ -1,3 +1,4 @@
+import { ADMITTED, RETRY, RETENTION, REVIEW } from "../../lib/services/fileService/deletionState.ts";
 import { Prisma } from "@prisma/client";
 import { readdir } from "node:fs/promises";
 import { REPORT_STATUS, REPORT_TYPES } from "../../lib/shared/constants/report.ts";
@@ -229,7 +230,16 @@ FROM Project t LEFT JOIN User u ON u.id=t.userId LEFT JOIN Program p ON p.id=t.p
         [cross, retry, projects, domain],
         sql`EXISTS(SELECT 1 FROM ProjectReport pr WHERE pr.fileId=t.id) AS linkedReport,
 t.userId,t.projectId,t.downloadStatus,t.deletion_status AS state,t.deletion_attempts AS attempts,
-t.deletion_next_attempt_at IS NOT NULL AS scheduled,t.deletion_next_attempt_at<=NOW(6) AS ready,t.deletion_last_error IS NOT NULL AS failed,
+t.deletion_next_attempt_at IS NOT NULL AS scheduled,t.deletion_next_attempt_at<=NOW(6) AS ready,
+CASE
+ WHEN t.deletion_last_error IS NULL THEN 'none'
+ WHEN t.deletion_last_error LIKE ${REVIEW + "%"} THEN 'review'
+ WHEN CAST(t.deletion_last_error AS BINARY)=CAST(${ADMITTED} AS BINARY) THEN 'admitted'
+ WHEN CAST(t.deletion_last_error AS BINARY)=CAST(${RETRY} AS BINARY) THEN 'retry'
+ WHEN CAST(t.deletion_last_error AS BINARY)=CAST(${RETENTION} AS BINARY) THEN 'retention'
+ WHEN t.deletion_last_error LIKE 'V%:%' THEN 'unknown'
+ ELSE 'legacy'
+END AS marker,
 (t.updated_at IS NULL OR t.updated_at<=NOW(6)-INTERVAL 5 MINUTE) AS stale,
 p.userId AS owner,p.deleted_at IS NOT NULL AS archived,t.created_at>p.deleted_at AS late,
 u.status AS uploader,IF(u.deleted_at IS NULL,NULL,u.purge_after<=NOW(6)) AS due
@@ -275,21 +285,52 @@ FROM UserFile t LEFT JOIN Project p ON p.id=t.projectId LEFT JOIN User u ON u.id
             if (r.archived && state === "active") projects.count("archivedActiveFiles");
             if (r.late) projects.issue("fileAfterArchive", sample, "HIGH");
             if (state === "unknown") retry.issue("invalidState", sample);
-            if (state === "deleting") {
-                retry.count("deleting");
-                if (r.ready || (!r.scheduled && r.stale)) retry.count("eligibleForRetry");
-                if (r.ready || (!r.scheduled && r.stale))
-                    retry.issue(r.scheduled ? "retryDue" : "stale", sample);
-                else retry.count(r.scheduled ? "backoff" : "inProgress");
-                if (r.attempts >= 2) retry.issue("repeatedFailures", sample);
-                if (
-                    Boolean(r.attempts) !== Boolean(r.scheduled) ||
-                    Boolean(r.failed) !== Boolean(r.scheduled)
-                )
-                    retry.issue("retryMetadata", sample);
-            } else if (r.scheduled || r.failed || (state === "active" && r.attempts))
-                retry.issue("unexpectedRetry", sample);
+            const marker = r.marker ?? "none";
             if (r.attempts < 0) retry.issue("negativeAttempts", sample);
+            if (state !== "deleting") {
+                if (r.scheduled || marker !== "none" || (state === "active" && r.attempts))
+                    retry.issue("unexpectedRetry", sample);
+                return;
+            }
+
+            retry.count("deleting");
+            if (r.attempts >= 2) retry.issue("repeatedFailures", sample);
+            if (marker === "review") {
+                retry.issue("manualReviewRequired", sample, "HIGH");
+                if (r.scheduled) retry.issue("retryMetadata", sample);
+                return;
+            }
+
+            // Selection alone never proves admission. A legacy row can be picked
+            // up solely to record a manual-review decision.
+            const selectable = r.ready || (!r.scheduled && r.stale);
+            if (selectable) retry.count("workerSelectable");
+            if (marker === "admitted") {
+                retry.count("admitted");
+                if (r.attempts !== 0 || r.scheduled) retry.issue("retryMetadata", sample);
+                else if (r.stale) {
+                    retry.count("eligibleForRetry");
+                    retry.issue("stale", sample);
+                } else retry.count("inProgress");
+            } else if (marker === "retention") {
+                if (!r.scheduled) retry.issue("retryMetadata", sample);
+                else if (r.ready) {
+                    retry.count("eligibleForRetry");
+                    retry.issue("revalidationDue", sample);
+                } else retry.count("lifecycleDeferred");
+            } else if (marker === "retry") {
+                if (!r.scheduled || !(r.attempts > 0)) retry.issue("retryMetadata", sample);
+                else if (r.ready) {
+                    retry.count("eligibleForRetry");
+                    retry.issue("retryDue", sample);
+                } else retry.count("backoff");
+            } else {
+                retry.issue("unverifiedAdmission", sample, "HIGH");
+                if (marker === "unknown") retry.issue("unknownMarker", sample);
+                if (r.ready) retry.count("retryDue");
+                if (Boolean(r.attempts) !== Boolean(r.scheduled) ||
+                    (marker !== "none") !== Boolean(r.scheduled)) retry.issue("retryMetadata", sample);
+            }
         },
     );
 

@@ -48,7 +48,7 @@ describe("user-docs [id] route DELETE", () => {
                 email: "tester@example.com",
             },
         } as never);
-        mockedMarkFileDeleting.mockResolvedValue(true);
+        mockedMarkFileDeleting.mockResolvedValue({ storagePath: "storage/documents/doc.pdf", attachmentFiles: [{ filePath: "storage/attachments/copied.pdf" }] } as never);
         mockedMarkFileDeleted.mockResolvedValue(true);
         mockedRemoveStoredFilePaths.mockResolvedValue(undefined);
         mockedScheduleFileDeletionRetry.mockResolvedValue(true);
@@ -124,12 +124,12 @@ describe("user-docs [id] route DELETE", () => {
                 ],
             }),
         );
-        expect(mockedMarkFileDeleting).toHaveBeenCalledWith(11);
+        expect(mockedMarkFileDeleting).toHaveBeenCalledWith(11, 1);
         expect(mockedMarkFileDeleted).toHaveBeenCalledWith(11, 1);
         expect(mockedLogAudit).toHaveBeenCalledOnce();
     });
 
-    it("still deletes db record when physical file is missing", async () => {
+    it("accepts ENOENT after confirmed admission", async () => {
         mockedGetFileForDeletion.mockResolvedValue({
             id: "11",
             userId: "1",
@@ -146,6 +146,20 @@ describe("user-docs [id] route DELETE", () => {
         expect(response.status).toBe(200);
         expect(mockedRemoveStoredFilePaths).toHaveBeenCalledOnce();
         expect(mockedMarkFileDeleted).toHaveBeenCalledWith(11, 1);
+    });
+
+    it("returns a conflict without scheduling over retention after unlink", async () => {
+        mockedGetFileForDeletion.mockResolvedValue({
+            id: "11", userId: "1", originalFileName: "doc.pdf", storagePath: "storage/documents/doc.pdf",
+        } as never);
+        mockedMarkFileDeleted.mockResolvedValueOnce(null);
+        const response = await DELETE(new Request("http://localhost/api/user-docs/11", {
+            method: "DELETE",
+        }) as never, { params: buildParams("11") });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({ error: "เลื่อนการลบเอกสารจนกว่าจะครบระยะเวลาเก็บรักษาบัญชี" });
+        expect(mockedRemoveStoredFilePaths).toHaveBeenCalledOnce();
+        expect(mockedScheduleFileDeletionRetry).not.toHaveBeenCalled();
     });
 
     it("keeps the db record when physical file deletion fails", async () => {
@@ -167,7 +181,7 @@ describe("user-docs [id] route DELETE", () => {
         });
 
         expect(response.status).toBe(500);
-        expect(mockedMarkFileDeleting).toHaveBeenCalledWith(11);
+        expect(mockedMarkFileDeleting).toHaveBeenCalledWith(11, 1);
         expect(mockedMarkFileDeleted).not.toHaveBeenCalled();
         expect(mockedScheduleFileDeletionRetry).toHaveBeenCalledWith(
             11,
@@ -183,7 +197,7 @@ describe("user-docs [id] route DELETE", () => {
             storagePath: "storage/documents/doc.pdf",
             deletionStatus: "active",
         } as never);
-        mockedMarkFileDeleting.mockResolvedValue(true);
+        mockedMarkFileDeleting.mockResolvedValue({ storagePath: "storage/documents/doc.pdf", attachmentFiles: [{ filePath: "storage/attachments/copied.pdf" }] } as never);
         mockedRemoveStoredFilePaths.mockResolvedValue(undefined);
         mockedMarkFileDeleted.mockRejectedValue(new Error("DB_UNAVAILABLE"));
 
@@ -195,7 +209,7 @@ describe("user-docs [id] route DELETE", () => {
         });
 
         expect(response.status).toBe(500);
-        expect(mockedMarkFileDeleting).toHaveBeenCalledWith(11);
+        expect(mockedMarkFileDeleting).toHaveBeenCalledWith(11, 1);
         expect(mockedMarkFileDeleting).toHaveBeenCalledBefore(
             mockedRemoveStoredFilePaths,
         );
@@ -204,5 +218,13 @@ describe("user-docs [id] route DELETE", () => {
             11,
             expect.objectContaining({ message: "DB_UNAVAILABLE" }),
         );
+    });
+
+    it("does not log success on a lost final transition", async () => {
+        mockedGetFileForDeletion.mockResolvedValue({ id: "11", userId: "1" } as never);
+        mockedMarkFileDeleted.mockResolvedValue(false);
+        const response = await DELETE(new Request("http://localhost/api/user-docs/11") as never, { params: buildParams("11") });
+        expect(response.status).toBe(409);
+        expect(mockedLogAudit).not.toHaveBeenCalled();
     });
 });
