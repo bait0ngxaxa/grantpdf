@@ -1,5 +1,6 @@
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { connection, withReader } from "./reader.mjs";
 import { createChecks, finish, render } from "./report.mjs";
 
 const usage =
@@ -33,22 +34,6 @@ export function parse(args) {
     }
     return options;
 }
-function connection(raw) {
-    if (!raw || /\s|[?#\\]|%(?![\da-f]{2})/i.test(raw)) throw Error();
-    if (!/^mysql:\/\/[^/@]+@[^/]+\/[\w-]+$/.test(raw)) throw Error();
-    const url = new URL(raw);
-    if (
-        url.protocol !== "mysql:" ||
-        !url.username ||
-        !url.password ||
-        !url.hostname ||
-        url.port === "0" ||
-        !/^\/[\w-]+$/.test(url.pathname)
-    )
-        throw Error();
-    url.search = "connection_limit=1&connect_timeout=5&socket_timeout=30";
-    return url.href;
-}
 async function main(args) {
     if (args.length === 1 && args[0] === "--help") {
         process.stdout.write(usage + "\n");
@@ -73,39 +58,20 @@ async function main(args) {
     process.on("SIGINT", stop);
     const startedAt = new Date().toISOString();
     const checks = createChecks(options);
-    let client;
     try {
-        // Never enable Prisma debug traces for diagnostic credentials or query parameters.
-        delete process.env.DEBUG;
-        delete process.env.RUST_LOG;
-        const { PrismaClient, Prisma } = await import("@prisma/client");
-        const { inspectDatabase } = await import("./database.mjs");
-        client = new PrismaClient({ datasourceUrl: url, log: [], errorFormat: "minimal" });
-        const read = async (query) => {
-            controller.signal.throwIfAborted();
-            return client.$queryRaw(query);
-        };
-        const grants = await read(Prisma.sql`SHOW GRANTS`);
-        if (
-            !grants.length ||
-            grants.some(
-                (row) =>
-                    !/^GRANT (USAGE|SELECT) ON .* TO /i.test(String(Object.values(row)[0])) ||
-                    /WITH GRANT OPTION/i.test(String(Object.values(row)[0])),
-            )
-        )
-            throw Error();
-        await inspectDatabase(read, checks, options, controller.signal);
+        await withReader(
+            url,
+            controller.signal,
+            async (read) => {
+                const { inspectDatabase } = await import("./database.mjs");
+                await inspectDatabase(read, checks, options, controller.signal);
+            },
+            () => checks.D17.partial("disconnect failed"),
+        );
     } catch {
         for (const c of Object.values(checks))
             if (c.executionStatus !== "SKIPPED")
                 c.partial("connection, SELECT-only grants or runtime unavailable");
-    } finally {
-        try {
-            await client?.$disconnect();
-        } catch {
-            checks.D17.partial("disconnect failed");
-        }
     }
     if (controller.signal.aborted) checks.D17.partial("interrupted");
     const report = finish(options, startedAt, checks);
