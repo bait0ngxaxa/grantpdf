@@ -113,7 +113,15 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
         if (userId === null || userId === undefined) return;
         let entry = accounts.get(userId);
         if (!entry) {
-            entry = { sharedReferences: 0, sizeMismatches: 0, unreadable: 0, missing: {} };
+            entry = {
+                sharedReferences: 0,
+                sizeMismatches: 0,
+                unreadable: 0,
+                missing: {},
+                deletingMissing: 0,
+                deletingUnreadable: 0,
+                deletingSizeMismatches: 0,
+            };
             accounts.set(userId, entry);
         }
         if (folder) entry.missing[folder] = (entry.missing[folder] ?? 0) + 1;
@@ -155,7 +163,11 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
         if (!identities.has(folder)) return;
         const result = await metadata(root, path);
         if (result.error) {
-            if (row.state === "deleting") quota.count("deletingUnobserved");
+            if (row.state === "deleting") {
+                // Missing may mean that only finalization is left, so D06 stays silent.
+                quota.count("deletingUnobserved");
+                note(row.userId, result.error === "missing" ? "deletingMissing" : "deletingUnreadable");
+            }
             if (result.error !== "missing") {
                 d.failures++;
                 if (active) {
@@ -174,6 +186,10 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
         if (active) d.matchedActive++;
         if (row.state === "deleted") quota.count("retainedDeletedReferences");
         if (!duplicate && refs.has(key)) observed += result.size;
+        if (row.state === "deleting" && result.size !== BigInt(row.bytes)) {
+            quota.count("deletingSizeMismatches");
+            note(row.userId, "deletingSizeMismatches");
+        }
         if (active && result.size !== BigInt(row.bytes)) {
             meta.issue("sizeMismatch", {
                 ...sample,
@@ -281,12 +297,18 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
                 unconfirmedMissing: null,
                 unreadableFiles: null,
                 sizeMismatches: null,
+                deletingMissingFiles: null,
+                deletingUnreadableFiles: null,
+                deletingSizeMismatches: null,
             };
             if (!deep) return evidence;
             evidence.missingFiles = 0;
             evidence.unconfirmedMissing = 0;
             evidence.unreadableFiles = entry?.unreadable ?? 0;
             evidence.sizeMismatches = entry?.sizeMismatches ?? 0;
+            evidence.deletingMissingFiles = entry?.deletingMissing ?? 0;
+            evidence.deletingUnreadableFiles = entry?.deletingUnreadable ?? 0;
+            evidence.deletingSizeMismatches = entry?.deletingSizeMismatches ?? 0;
             for (const [folder, n] of Object.entries(entry?.missing ?? {})) {
                 if (directories[folder].verification === "VERIFIED") evidence.missingFiles += n;
                 else evidence.unconfirmedMissing += n;

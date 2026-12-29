@@ -5,6 +5,7 @@ import { FILE_DELETION_STATUS as State, USER_LIFECYCLE_STATUS as User } from "@/
 import { invalidateDashboardStats } from "../dashboardStatsCache";
 import { lockFileAccess } from "../filePersistence";
 import { releaseStorageQuota } from "../storageQuotaService";
+import { readAccountLifecycle } from "../userService/accountLifecycle";
 import { assertPurgeDue, buildNoSharedProjectDataWhere } from "../userService/purgeBlockers";
 import { assertExclusivePaths, canonicalPath, inspectPath } from "./deletionStorage";
 
@@ -113,18 +114,12 @@ export async function markUserFilesDeleting(userId: number, now: Date): Promise<
     return prisma.$transaction(async tx => {
         await lockStorageUser(tx, userId);
         await tx.$queryRaw`SELECT id FROM Project WHERE userId = ${userId} ORDER BY id FOR UPDATE`;
-        const eligible = await tx.user.findFirst({
-            where: { id: userId, status: User.DELETED, deletedAt: { not: null },
-                purgeAfter: { lte: now }, ...buildNoSharedProjectDataWhere(userId) },
-            select: { deletedAt: true, purgeAfter: true },
+        await assertPurgeDue(tx, userId, now);
+        const unshared = await tx.user.findFirst({
+            where: { id: userId, ...buildNoSharedProjectDataWhere(userId) },
+            select: { id: true },
         });
-        if (!eligible) {
-            await assertPurgeDue(tx, userId, now);
-            throw new DeletionBlocked("PURGE_RELATIONSHIP_OR_STATE");
-        }
-        if (!eligible.deletedAt || !eligible.purgeAfter || !(eligible.deletedAt <= eligible.purgeAfter)) {
-            throw new DeletionBlocked("PURGE_LIFECYCLE_INVALID");
-        }
+        if (!unshared) throw new DeletionBlocked("PURGE_RELATIONSHIP_OR_STATE");
         const files = await tx.userFile.findMany({
             where: { userId, deletionStatus: { not: State.DELETED } },
             orderBy: { id: "asc" }, take: 501, select,
@@ -142,29 +137,27 @@ async function lifecycleAllowsDeletion(
     const now = deletionTime(clock);
     if (!admitted(file.deletionLastError)) throw new DeletionBlocked("UNVERIFIED_ADMISSION");
     if (file.deletionNextAttemptAt && file.deletionNextAttemptAt > now) return file.deletionLastError === RETENTION ? null : false;
-    const account = await tx.user.findFirst({
-        where: { id: file.userId, OR: [
-            { status: User.ACTIVE, deletedAt: null },
-            { status: User.DELETED, purgeAfter: { gt: now } },
-            { status: User.DELETED, purgeAfter: { lte: now }, ...buildNoSharedProjectDataWhere(file.userId) },
-        ] },
-        select: { status: true, deletedAt: true, purgeAfter: true },
-    });
-    if (account?.status === User.ACTIVE && account.deletedAt === null && account.purgeAfter === null) return true;
-    if (account?.status !== User.DELETED || !account.deletedAt || !account.purgeAfter ||
-        !(account.deletedAt <= account.purgeAfter)) {
+    const account = await readAccountLifecycle(tx, file.userId, now);
+    if (account?.status === User.ACTIVE && account.unscheduled) return true;
+    if (account?.status !== User.DELETED || !account.ordered) {
         throw new DeletionBlocked("USER_STATE_OR_RELATIONSHIP");
     }
+    if (account.due) {
+        const unshared = await tx.user.findFirst({
+            where: { id: file.userId, ...buildNoSharedProjectDataWhere(file.userId) },
+            select: { id: true },
+        });
+        if (!unshared) throw new DeletionBlocked("USER_STATE_OR_RELATIONSHIP");
+        return true;
+    }
     // An ordered future pair may reflect clock skew. Only defer in that case.
-    // Expiry implies deletedAt <= purgeAfter <= now and passed the relationship filter.
-    if (account.purgeAfter <= now) return true;
     const changed = await tx.userFile.updateMany({
         where: {
             id: file.id, userId: file.userId, deletionStatus: State.DELETING,
             deletionLastError: file.deletionLastError, deletionAttempts: file.deletionAttempts,
             OR: [{ deletionNextAttemptAt: null }, { deletionNextAttemptAt: { lte: now } }],
         },
-        data: { deletionLastError: RETENTION, deletionNextAttemptAt: account.purgeAfter },
+        data: { deletionLastError: RETENTION, deletionNextAttemptAt: account.resumeAt },
     });
     if (changed.count !== 1) throw new Error("DELETION_SCHEDULE_CHANGED");
     return null;

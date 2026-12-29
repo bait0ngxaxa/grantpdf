@@ -1,4 +1,4 @@
-import { deletionTime, DeletionBlocked, REVIEW } from "./deletionState";
+import { admitted, deletionTime, type DeletionClock, DeletionBlocked, REVIEW } from "./deletionState";
 import { prisma } from "@/lib/server/db";
 import { FILE_DELETION_STATUS } from "@/lib/shared/constants";
 import { loadAdmittedFile, markFileDeleted } from "./admission";
@@ -18,6 +18,10 @@ export interface FileDeletionReconciliationOptions {
     userId?: number;
 }
 
+/**
+ * `scanned - completed - failed` files needed nothing from this run: deferred
+ * for retention, rescheduled, or already finalized by another worker.
+ */
 export interface FileDeletionReconciliationResult {
     scanned: number;
     completed: number;
@@ -73,6 +77,48 @@ async function findDeletingFiles(
     });
 }
 
+/**
+ * Another worker finalized the file, its account is gone, or the admitted work
+ * is scheduled for later. Anything else is still unresolved.
+ */
+async function isHandledElsewhere(id: number): Promise<boolean> {
+    const file = await prisma.userFile.findUnique({
+        where: { id },
+        select: {
+            deletionStatus: true,
+            deletionLastError: true,
+            deletionNextAttemptAt: true,
+        },
+    });
+    if (!file || file.deletionStatus === FILE_DELETION_STATUS.DELETED) return true;
+    return (
+        file.deletionStatus === FILE_DELETION_STATUS.DELETING &&
+        admitted(file.deletionLastError) &&
+        file.deletionNextAttemptAt !== null
+    );
+}
+
+/** Returns whether this run finalized the file. Throws when it stays unresolved. */
+async function reconcileFile(
+    { id, userId }: DeletingFileCandidate,
+    clock: DeletionClock | undefined,
+): Promise<boolean> {
+    try {
+        const file = await loadAdmittedFile(id, userId, clock);
+        if (file) {
+            await removeStoredFilePaths(file);
+            const finalized = await markFileDeleted(id, userId, clock);
+            if (finalized !== false) return finalized === true;
+        }
+    } catch (error) {
+        const accountGone =
+            error instanceof DeletionBlocked && error.reason === "USER_UNAVAILABLE";
+        if (!accountGone) throw error;
+    }
+    if (await isHandledElsewhere(id)) return false;
+    throw new DeletionBlocked("FINAL_STATE_CHANGED");
+}
+
 export async function reconcileDeletingFiles(
     options: FileDeletionReconciliationOptions = {},
 ): Promise<FileDeletionReconciliationResult> {
@@ -90,16 +136,7 @@ export async function reconcileDeletingFiles(
 
     for (const candidate of candidates) {
         try {
-            const file = await loadAdmittedFile(candidate.id, candidate.userId, clock);
-            if (!file) continue;
-            await removeStoredFilePaths(file);
-            const result = await markFileDeleted(candidate.id, candidate.userId, clock);
-            if (result === null) continue;
-            if (result) {
-                completed += 1;
-            } else {
-                failed += 1;
-            }
+            if (await reconcileFile(candidate, clock)) completed += 1;
         } catch (error: unknown) {
             failed += 1;
             await scheduleFileDeletionRetry(

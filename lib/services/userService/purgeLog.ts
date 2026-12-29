@@ -1,4 +1,4 @@
-import type { UserPurgeResult } from "./purgeOutcomes";
+import { hasPurgeFailure, type UserPurgeResult } from "./purgeOutcomes";
 
 const REPEAT_AFTER_MS = 60 * 60 * 1000;
 const MAX_REMEMBERED_ACCOUNTS = 500;
@@ -41,12 +41,12 @@ export function purgeErrorCode(error: unknown): string | undefined {
         : undefined;
 }
 
-/** Failures are reported on every run, a backlog without failures once an hour. */
+/** Account and file failures are reported on every run, a backlog without failures once an hour. */
 export function logPurgeResult(
     source: "worker" | "internal_api",
     result: UserPurgeResult,
 ): void {
-    if (result.failed > 0) {
+    if (hasPurgeFailure(result)) {
         console.error("USER_PURGE_PARTIAL_FAILURE", { source, ...result });
         return;
     }

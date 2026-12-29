@@ -1,4 +1,5 @@
 import type { DeletionBlockReason } from "../fileService/deletionState";
+import type { FileDeletionReconciliationResult } from "../fileService/reconciliation";
 
 export const USER_PURGE_OUTCOME = {
     PURGED: "purged",
@@ -33,6 +34,11 @@ export interface UserPurgeResult extends UserPurgeCounts {
     scanned: number;
     /** Scanned accounts that passed the shared-project check and took a lock. */
     processed: number;
+    /**
+     * Files handled during this run, summed over accounts. An account keeps its
+     * own outcome, so a failed file does not raise the account counter `failed`.
+     */
+    fileReconciliation: FileDeletionReconciliationResult;
     /** The run stopped at `limit` with due accounts left to examine. */
     scanBudgetExhausted: boolean;
     /** Due accounts were left for the next run, for either budget. */
@@ -93,6 +99,13 @@ export const COUNTER_BY_OUTCOME: Readonly<
     already_purged: "alreadyPurged",
     failed: "failed",
 };
+
+/** An account or a file failed. Waiting, deferred and blocked work does not count. */
+export function hasPurgeFailure(
+    result: Pick<UserPurgeResult, "failed" | "fileReconciliation">,
+): boolean {
+    return result.failed > 0 || result.fileReconciliation.failed > 0;
+}
 
 export function emptyPurgeCounts(): UserPurgeCounts {
     return {

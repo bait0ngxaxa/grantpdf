@@ -42,14 +42,13 @@ const mockedTransaction = vi.mocked(prisma.$transaction);
 
 function createTransactionClient(): Record<string, unknown> {
     return {
-        $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
+        // Serves the row locks and the lifecycle, which MySQL evaluates.
+        $queryRaw: vi.fn().mockResolvedValue([{
+            id: 7, status: "deleted", storageUsedBytes: BigInt(0), purgeAfter: new Date(0),
+            unscheduled: 0, ordered: 1, due: 1, fractional: 0,
+        }]),
         user: {
             deleteMany: mocks.userDeleteMany,
-            findFirst: async () => ({
-                deletedAt: new Date(0),
-                purgeAfter: new Date(0),
-                storageUsedBytes: BigInt(0),
-            }),
         },
         userFile: { count: mocks.pendingFiles },
         auditLog: {
@@ -108,6 +107,7 @@ describe("purgeDeletedUsers shared-project safety", () => {
             scanBudgetExhausted: false,
             moreCandidates: false,
             oldestDueAgeSeconds: null,
+            fileReconciliation: { scanned: 0, completed: 0, failed: 0 },
         });
 
         expect(mocks.markUserFilesDeleting).not.toHaveBeenCalled();
@@ -187,6 +187,7 @@ describe("purgeDeletedUsers shared-project safety", () => {
             scanBudgetExhausted: false,
             moreCandidates: false,
             oldestDueAgeSeconds: null,
+            fileReconciliation: { scanned: 2, completed: 2, failed: 0 },
         });
 
         expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(7, expect.any(Date));
@@ -242,6 +243,7 @@ describe("purgeDeletedUsers shared-project safety", () => {
             scanBudgetExhausted: false,
             moreCandidates: false,
             oldestDueAgeSeconds: null,
+            fileReconciliation: { scanned: 4, completed: 4, failed: 0 },
         });
 
         expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(8, expect.any(Date));

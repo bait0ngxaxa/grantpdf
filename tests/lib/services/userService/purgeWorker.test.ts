@@ -11,6 +11,7 @@ function purgeResult(override: Partial<UserPurgeResult> = {}): UserPurgeResult {
         ...emptyPurgeCounts(),
         scanned: 0,
         processed: 0,
+        fileReconciliation: { scanned: 0, completed: 0, failed: 0 },
         scanBudgetExhausted: false,
         moreCandidates: false,
         oldestDueAgeSeconds: null,
@@ -76,6 +77,24 @@ describe("user purge worker", () => {
         expect(console.warn).toHaveBeenCalledOnce();
         await vi.advanceTimersByTimeAsync(3 * MINUTE);
         expect(console.warn).toHaveBeenCalledTimes(2);
+    });
+});
+
+describe("file failures in the worker log", () => {
+    it("reports them on every run although no account failed and a backlog was just logged", async () => {
+        vi.resetModules();
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        const { logPurgeResult } = await import("@/lib/services/userService/purgeLog");
+        const waiting = purgeResult({ scanned: 1, processed: 1, waitingForFiles: 1 });
+        const failing = { ...waiting, fileReconciliation: { scanned: 1, completed: 0, failed: 1 } };
+
+        for (const result of [waiting, failing, waiting, failing]) logPurgeResult("worker", result);
+
+        expect(warn).toHaveBeenCalledExactlyOnceWith("USER_PURGE_BACKLOG", { source: "worker", ...waiting });
+        expect(error).toHaveBeenCalledTimes(2);
+        expect(error).toHaveBeenCalledWith("USER_PURGE_PARTIAL_FAILURE", { source: "worker", ...failing });
+        vi.restoreAllMocks();
     });
 });
 

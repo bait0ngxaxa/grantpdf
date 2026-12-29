@@ -5,6 +5,7 @@ import {
     logPurgeResult,
     purgeErrorCode,
 } from "@/lib/services/userService/purgeLog";
+import { hasPurgeFailure } from "@/lib/services/userService/purgeOutcomes";
 
 export const runtime = "nodejs";
 
@@ -21,7 +22,7 @@ export async function POST(request: Request): Promise<NextResponse> {
         return NextResponse.json({
             success: true,
             ...result,
-            ...(result.failed > 0 ? { partialFailure: true } : {}),
+            ...(hasPurgeFailure(result) ? { partialFailure: true } : {}),
         });
     } catch (error: unknown) {
         console.error("USER_PURGE_RUN_FAILED", { code: purgeErrorCode(error) });

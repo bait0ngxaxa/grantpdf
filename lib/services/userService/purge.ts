@@ -10,6 +10,7 @@ import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
 import {
     markUserFilesDeleting,
     reconcileDeletingFiles,
+    type FileDeletionReconciliationResult,
 } from "@/lib/services/fileService";
 import {
     assertPurgeDue,
@@ -137,14 +138,16 @@ async function processUser(
     frozenTime: Date | undefined,
     now: Date,
     shouldLog: ShouldLog,
+    recordFiles: (result: FileDeletionReconciliationResult) => void,
 ): Promise<UserPurgeOutcome> {
     try {
         await markUserFilesDeleting(userId, now);
-        await reconcileDeletingFiles({
+        // Recorded at once, so a later failure of this account cannot hide it.
+        recordFiles(await reconcileDeletingFiles({
             userId,
             now: frozenTime,
             limit: PURGE_FILE_BATCH_LIMIT,
-        });
+        }));
 
         const outcome = await hardDeleteUserIfReady(userId, now);
         if (outcome === USER_PURGE_OUTCOME.PURGED) return outcome;
@@ -198,6 +201,12 @@ export async function purgeDeletedUsers(
     const page = await findPurgeCandidates(now, limit, schedule.last);
     const shouldLog = createPurgeLogBudget();
     const counts = emptyPurgeCounts();
+    const files: FileDeletionReconciliationResult = { scanned: 0, completed: 0, failed: 0 };
+    const recordFiles = (result: FileDeletionReconciliationResult): void => {
+        files.scanned += result.scanned;
+        files.completed += result.completed;
+        files.failed += result.failed;
+    };
     const purgedUserIds: number[] = [];
     let scanned = 0;
     let processed = 0;
@@ -214,7 +223,7 @@ export async function purgeDeletedUsers(
                 outcome = USER_PURGE_OUTCOME.BLOCKED_BY_SHARED_PROJECT;
             } else {
                 processed += 1;
-                outcome = await processUser(userId, options.now, now, shouldLog);
+                outcome = await processUser(userId, options.now, now, shouldLog, recordFiles);
             }
         } catch (error) {
             outcome = USER_PURGE_OUTCOME.FAILED;
@@ -238,6 +247,7 @@ export async function purgeDeletedUsers(
         scanned,
         processed,
         ...counts,
+        fileReconciliation: files,
         scanBudgetExhausted: page.more && scanned === limit,
         moreCandidates: page.more || scanned < page.candidates.length,
         oldestDueAgeSeconds: await findOldestDueAge(now),

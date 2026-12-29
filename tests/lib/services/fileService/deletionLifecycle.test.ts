@@ -44,8 +44,21 @@ describe("file deletion lifecycle", () => {
         attachmentFiles: [], storagePath: "documents/a", deletionStatus: "active", deletionAttempts: 0,
         deletionLastError: "V1:ADMITTED",
     };
+    interface Lifecycle { status?: string; deletedAt: Date | null; purgeAfter: Date | null }
+    const lifecycle = vi.fn<() => Lifecycle>();
+    /** Answers the lifecycle query the way MySQL does. Every other raw query is a lock. */
+    const queryRaw = async (sql: TemplateStringsArray, now: Date): Promise<unknown[]> => {
+        if (!sql.join("?").includes("deleted_at <= purge_after")) return [{ id: 7 }];
+        const { status = "deleted", deletedAt, purgeAfter } = lifecycle();
+        return [{
+            status, purgeAfter, storageUsedBytes: BigInt(0), fractional: 0,
+            unscheduled: Number(deletedAt === null && purgeAfter === null),
+            ordered: Number(deletedAt !== null && purgeAfter !== null && deletedAt <= purgeAfter),
+            due: Number(deletedAt !== null && purgeAfter !== null && purgeAfter <= now),
+        }];
+    };
     const tx = {
-        $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
+        $queryRaw: vi.fn(queryRaw),
         userFile: {
             findFirst: mockedFindFirst, updateMany: mockedUpdateMany,
             findMany: vi.fn(), aggregate,
@@ -55,13 +68,14 @@ describe("file deletion lifecycle", () => {
             aggregate: vi.fn().mockResolvedValue({ _sum: { fileSize: null }, _min: { fileSize: null } }),
         },
         user: {
-            updateMany: mockedUserUpdateMany, findFirst: vi.fn().mockResolvedValue({ status: "active", deletedAt: null, purgeAfter: null }),
+            updateMany: mockedUserUpdateMany, findFirst: vi.fn().mockResolvedValue({ id: 7 }),
             findUniqueOrThrow: vi.fn().mockResolvedValue({ storageUsedBytes: BigInt(0) }),
         },
     };
 
     beforeEach(() => {
         vi.clearAllMocks();
+        lifecycle.mockReset().mockReturnValue({ status: "active", deletedAt: null, purgeAfter: null });
         mockedTransaction.mockImplementation(async callback => callback(tx as never));
         aggregate.mockResolvedValue({ _sum: { fileSize: BigInt(0) } });
         mockedUpdateMany.mockResolvedValue({ count: 1 });
@@ -76,7 +90,7 @@ describe("file deletion lifecycle", () => {
         mockedFindFirst.mockResolvedValue({ ...file, deletionStatus: "deleting", deletionLastError: marker,
             deletionAttempts: marker === "V1:RETRY" ? 1 : 0, deletionNextAttemptAt: null } as never);
         const now = new Date("2031-01-02Z");
-        tx.user.findFirst.mockResolvedValueOnce({ status: "deleted", deletedAt, purgeAfter });
+        lifecycle.mockReturnValueOnce({ status: "deleted", deletedAt, purgeAfter });
         expect(await loadAdmittedFile(11, 7, now)).toBeNull();
         expect(mockedUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
             data: { deletionLastError: "V1:RETENTION", deletionNextAttemptAt: purgeAfter },
@@ -96,7 +110,7 @@ describe("file deletion lifecycle", () => {
                 expect(tx.$queryRaw).toHaveBeenCalledTimes(locks + 2);
                 return deletedAt;
             });
-            tx.user.findFirst.mockResolvedValueOnce({ status: "deleted", deletedAt, purgeAfter });
+            lifecycle.mockReturnValueOnce({ status: "deleted", deletedAt, purgeAfter });
             expect(await decide(11, 7, clock)).toBeNull();
             expect(clock).toHaveBeenCalledOnce();
             expect(mockedUpdateMany).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -108,7 +122,7 @@ describe("file deletion lifecycle", () => {
     });
 
     it("defers an ordered future pair under clock skew without granting deletion", async () => {
-        tx.user.findFirst.mockResolvedValueOnce({ status: "deleted", deletedAt: new Date(2), purgeAfter: new Date(5) });
+        lifecycle.mockReturnValueOnce({ status: "deleted", deletedAt: new Date(2), purgeAfter: new Date(5) });
         expect(await markFileDeleted(11, 7, new Date(1))).toBeNull();
         expect(mockedUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
             data: { deletionLastError: "V1:RETENTION", deletionNextAttemptAt: new Date(5) },
@@ -124,8 +138,8 @@ describe("file deletion lifecycle", () => {
         { status: "deleted", deletedAt: new Date(1), purgeAfter: new Date(NaN) },
         { status: "active", deletedAt: null, purgeAfter: new Date(5) },
         { status: "unknown", deletedAt: null, purgeAfter: null },
-    ])("blocks malformed lifecycle %j", async lifecycle => {
-        tx.user.findFirst.mockResolvedValueOnce(lifecycle);
+    ])("blocks malformed lifecycle %j", async malformed => {
+        lifecycle.mockReturnValueOnce(malformed);
         await expect(loadAdmittedFile(11, 7, new Date(3))).rejects.toThrow("USER_STATE_OR_RELATIONSHIP");
         expect(mockedUpdateMany).not.toHaveBeenCalled();
     });
@@ -139,7 +153,7 @@ describe("file deletion lifecycle", () => {
     });
 
     it("claims the entire checked purge set", async () => {
-        tx.user.findFirst.mockResolvedValueOnce({ deletedAt: new Date(0), purgeAfter: new Date(1) });
+        lifecycle.mockReturnValueOnce({ deletedAt: new Date(0), purgeAfter: new Date(1) });
         await expect(markUserFilesDeleting(7, new Date())).resolves.toBe(1);
         expect(mockedUpdateMany).toHaveBeenCalledOnce();
     });

@@ -631,3 +631,24 @@ it("assesses quota differences per account without proposing a repair", async ()
         await rm(root, { recursive: true, force: true });
     }
 }, 30000);
+
+it("names every kind of pending deletion per account", async () => {
+    const { id: userId } = await db.user.create({ data: {
+        name: "pending", email: "pending@example.invalid", password: "disabled", storageUsedBytes: 6,
+    } });
+    try {
+        const markers = ["V1:ADMITTED", "V1:RETRY", "V1:RETENTION", "REVIEW:FILE_SHARED_REFERENCE", null, "/private-fixture/old"];
+        await db.userFile.createMany({ data: markers.map((deletionLastError, i) => ({
+            userId, storagePath: "documents/pending-" + i, fileSize: 1, fileExtension: "pdf",
+            originalFileName: "private-fixture", deletionStatus: "deleting", deletionLastError,
+        })) });
+        const list = inspect(["--sample-limit=100"]).D09.metrics.accountAssessments as Record<string, unknown>[];
+        expect(list.find((item) => item.userId === userId)).toMatchObject({
+            classification: "PENDING_DELETION", difference: "0", outstandingRelease: "6", largestRelease: "1",
+            pendingDeletions: 6, pendingRetry: 1, pendingRetention: 1, pendingReview: 1, pendingUnverified: 2,
+            manualRepairReviewable: false, needsInvestigation: true,
+        });
+    } finally {
+        await db.user.delete({ where: { id: userId } });
+    }
+}, 30000);
