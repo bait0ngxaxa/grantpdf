@@ -45,6 +45,14 @@ export async function removeFixtures(): Promise<void> {
     await prisma.user.deleteMany({ where: { id: userId } });
 }
 
+/**
+ * Suites that count purge results need a database without due accounts, but
+ * others leave some behind. Files run one at a time on a disposable database.
+ */
+export async function removeDeletedAccounts(): Promise<void> {
+    await prisma.user.deleteMany({ where: { status: "deleted" } });
+}
+
 export async function createUser(data: Partial<Prisma.UserUncheckedCreateInput> = {}): Promise<number> {
     const { id } = await prisma.user.create({
         data: { name: "fixture", email: `${randomUUID()}@example.invalid`, password: "disabled", ...data },

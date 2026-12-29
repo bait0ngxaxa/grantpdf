@@ -57,7 +57,10 @@ async function identity(root, folder) {
 // The override is internal to tests. The CLI never accepts a capacity option.
 export async function storageChecks(c, options, signal, capacity = 250000) {
     const { D06: files, D07: orphans, D08: meta, D09: quota } = c;
-    const refs = new Set();
+    // Digest to the first uploader seen, so both sides of a shared path are reported.
+    const refs = new Map();
+    const sharedKeys = new Set();
+    const accounts = new Map();
     const deep = options.mode === "deep";
     const tracking = meta.metrics;
     Object.assign(tracking, {
@@ -106,6 +109,25 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
         }
     }
 
+    function note(userId, key, folder) {
+        if (userId === null || userId === undefined) return;
+        let entry = accounts.get(userId);
+        if (!entry) {
+            entry = {
+                sharedReferences: 0,
+                sizeMismatches: 0,
+                unreadable: 0,
+                missing: {},
+                deletingMissing: 0,
+                deletingUnreadable: 0,
+                deletingSizeMismatches: 0,
+            };
+            accounts.set(userId, entry);
+        }
+        if (folder) entry.missing[folder] = (entry.missing[folder] ?? 0) + 1;
+        else entry[key]++;
+    }
+
     async function inspect(row) {
         const { path, error } = normalize(row.path);
         const sample = row.attachment
@@ -125,7 +147,12 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
         if (duplicate) {
             meta.issue("sharedPath", sample, "LOW");
             quota.count("sharedReferences");
-        } else if (refs.size < capacity) refs.add(key);
+            if (!sharedKeys.has(key)) {
+                sharedKeys.add(key);
+                note(refs.get(key), "sharedReferences");
+            }
+            note(row.userId, "sharedReferences");
+        } else if (refs.size < capacity) refs.set(key, row.userId);
         else tracking.capacityExceeded = true;
         if (!deep) return;
         const folder = path.split("/")[0];
@@ -136,12 +163,20 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
         if (!identities.has(folder)) return;
         const result = await metadata(root, path);
         if (result.error) {
-            if (row.state === "deleting") quota.count("deletingUnobserved");
+            if (row.state === "deleting") {
+                // Missing may mean that only finalization is left, so D06 stays silent.
+                quota.count("deletingUnobserved");
+                note(row.userId, result.error === "missing" ? "deletingMissing" : "deletingUnreadable");
+            }
             if (result.error !== "missing") {
                 d.failures++;
-                if (active) files.issue(result.error, sample);
+                if (active) {
+                    files.issue(result.error, sample);
+                    note(row.userId, "unreadable");
+                }
             } else if (active) {
                 d.unconfirmedMissing++;
+                note(row.userId, "missing", folder);
                 const buffer = examples.get(folder);
                 if (buffer.length < options.sampleLimit) buffer.push(sample);
             }
@@ -151,6 +186,10 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
         if (active) d.matchedActive++;
         if (row.state === "deleted") quota.count("retainedDeletedReferences");
         if (!duplicate && refs.has(key)) observed += result.size;
+        if (row.state === "deleting" && result.size !== BigInt(row.bytes)) {
+            quota.count("deletingSizeMismatches");
+            note(row.userId, "deletingSizeMismatches");
+        }
         if (active && result.size !== BigInt(row.bytes)) {
             meta.issue("sizeMismatch", {
                 ...sample,
@@ -158,6 +197,7 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
                 logical: String(row.bytes),
             });
             quota.count("physicalDiscrepancies");
+            note(row.userId, "sizeMismatches");
         }
     }
     const cutoff = Date.now() - 24 * 60 * 60 * 1000;
@@ -241,6 +281,40 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
     }
 
     return {
+        // Call after finish(): a missing file only counts as confirmed once its
+        // folder was verified. Quick mode has no physical evidence at all.
+        account(userId) {
+            const entry = accounts.get(userId);
+            const evidence = {
+                physicalEvidence: !deep
+                    ? "NOT_INSPECTED"
+                    : quota.metrics.physicalBytesComplete
+                      ? "COMPLETE"
+                      : "INCOMPLETE",
+                referencesComplete: tracking.referenceCoverageComplete,
+                sharedReferences: entry?.sharedReferences ?? 0,
+                missingFiles: null,
+                unconfirmedMissing: null,
+                unreadableFiles: null,
+                sizeMismatches: null,
+                deletingMissingFiles: null,
+                deletingUnreadableFiles: null,
+                deletingSizeMismatches: null,
+            };
+            if (!deep) return evidence;
+            evidence.missingFiles = 0;
+            evidence.unconfirmedMissing = 0;
+            evidence.unreadableFiles = entry?.unreadable ?? 0;
+            evidence.sizeMismatches = entry?.sizeMismatches ?? 0;
+            evidence.deletingMissingFiles = entry?.deletingMissing ?? 0;
+            evidence.deletingUnreadableFiles = entry?.deletingUnreadable ?? 0;
+            evidence.deletingSizeMismatches = entry?.deletingSizeMismatches ?? 0;
+            for (const [folder, n] of Object.entries(entry?.missing ?? {})) {
+                if (directories[folder].verification === "VERIFIED") evidence.missingFiles += n;
+                else evidence.unconfirmedMissing += n;
+            }
+            return evidence;
+        },
         async page(rows) {
             for (let i = 0; i < rows.length; i += options.concurrency) {
                 signal.throwIfAborted();

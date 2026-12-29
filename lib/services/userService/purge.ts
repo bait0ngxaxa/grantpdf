@@ -10,67 +10,57 @@ import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
 import {
     markUserFilesDeleting,
     reconcileDeletingFiles,
+    type FileDeletionReconciliationResult,
 } from "@/lib/services/fileService";
 import {
+    assertPurgeDue,
     buildNoSharedProjectDataWhere,
     findUserPurgeBlockers,
     type UserPurgeBlockers,
 } from "./purgeBlockers";
+import { findPurgeCandidates, type PurgeSchedule } from "./purgeCandidates";
+import { createPurgeLogBudget, purgeErrorCode } from "./purgeLog";
+import {
+    COUNTER_BY_OUTCOME,
+    emptyPurgeCounts,
+    OUTCOME_BY_REASON,
+    USER_PURGE_OUTCOME,
+    type UserPurgeOutcome,
+    type UserPurgeResult,
+} from "./purgeOutcomes";
 
 const DEFAULT_PURGE_LIMIT = 100;
 const MAX_PURGE_LIMIT = 500;
 const PURGE_FILE_BATCH_LIMIT = 500;
 
-const USER_PURGE_OUTCOME = {
-    PURGED: "purged",
-    WAITING_FOR_FILES: "waiting_for_files",
-    BLOCKED_BY_SHARED_PROJECT: "blocked_by_shared_project",
-} as const;
-
-export type UserPurgeOutcome =
-    (typeof USER_PURGE_OUTCOME)[keyof typeof USER_PURGE_OUTCOME];
-
 export interface UserPurgeOptions {
     now?: Date;
+    /** Scan budget: accounts examined per run, 100 by default and 500 at most. */
     limit?: number;
+    /** Processing budget: accounts that reach file and account deletion. Defaults to `limit`. */
+    processLimit?: number;
+    /** Rotation state. Runs in one process share the default one. */
+    schedule?: PurgeSchedule;
 }
 
-export interface UserPurgeResult {
-    scanned: number;
-    purged: number;
-    waitingForFiles: number;
-    blockedBySharedProjects: number;
-    failed: number;
-}
+type ShouldLog = ReturnType<typeof createPurgeLogBudget>;
 
-function normalizeLimit(limit?: number): number {
-    if (limit === undefined) return DEFAULT_PURGE_LIMIT;
+const processSchedule: PurgeSchedule = { last: null };
+
+function normalizeLimit(limit: number | undefined, fallback: number): number {
+    if (limit === undefined || Number.isNaN(limit)) return fallback;
     return Math.min(Math.max(1, Math.trunc(limit)), MAX_PURGE_LIMIT);
 }
 
-async function findDueDeletedUsers(
-    now: Date,
-    limit: number,
-): Promise<Array<{ id: number }>> {
-    return prisma.user.findMany({
-        where: {
-            status: USER_LIFECYCLE_STATUS.DELETED,
-            deletedAt: { not: null },
-            purgeAfter: { lte: now },
-        },
-        orderBy: { purgeAfter: "asc" },
-        take: limit,
-        select: { id: true },
-    });
-}
-
+/** Locks User before Project, then decides everything again from current rows. */
 async function hardDeleteUserIfReady(
     userId: number,
     now: Date,
-): Promise<boolean> {
-    const deleted = await prisma.$transaction(async (tx) => {
+): Promise<UserPurgeOutcome> {
+    return prisma.$transaction(async (tx) => {
         await lockStorageUser(tx, userId);
         await tx.$queryRaw`SELECT id FROM Project WHERE userId = ${userId} ORDER BY id FOR UPDATE`;
+        const account = await assertPurgeDue(tx, userId, now);
         const result = await tx.user.deleteMany({
             where: {
                 id: userId,
@@ -88,7 +78,20 @@ async function hardDeleteUserIfReady(
                 AND: buildNoSharedProjectDataWhere(userId),
             },
         });
-        if (result.count !== 1) return false;
+        if (result.count !== 1) {
+            const pendingFiles = await tx.userFile.count({
+                where: {
+                    userId,
+                    deletionStatus: { not: FILE_DELETION_STATUS.DELETED },
+                },
+            });
+            if (pendingFiles > 0) return USER_PURGE_OUTCOME.WAITING_FOR_FILES;
+            throw new DeletionBlocked(
+                account.storageUsedBytes === BigInt(0)
+                    ? "PURGE_RELATIONSHIP_OR_STATE"
+                    : "UNSAFE_QUOTA_RELEASE",
+            );
+        }
 
         await tx.auditLog.create({
             data: {
@@ -102,28 +105,16 @@ async function hardDeleteUserIfReady(
             },
         });
 
-        return true;
+        return USER_PURGE_OUTCOME.PURGED;
     });
-
-    return deleted;
-}
-
-const lastWarning = new Map<number, { reason: string; at: number }>();
-
-function shouldWarn(userId: number, reason: string): boolean {
-    const previous = lastWarning.get(userId);
-    const at = Date.now();
-    if (previous?.reason === reason && at - previous.at < 3600000) return false;
-    if (lastWarning.size >= MAX_PURGE_LIMIT) lastWarning.clear();
-    lastWarning.set(userId, { reason, at });
-    return true;
 }
 
 function logSharedProjectBlocker(
     userId: number,
     blockers: UserPurgeBlockers,
+    shouldLog: ShouldLog,
 ): void {
-    if (!shouldWarn(userId, JSON.stringify(blockers))) return;
+    if (!shouldLog(userId, JSON.stringify(blockers))) return;
     console.warn("User purge blocked by shared project data", {
         userId,
         projectIds: blockers.projectIds,
@@ -133,82 +124,132 @@ function logSharedProjectBlocker(
     });
 }
 
-async function purgeOneUser(
+async function isBlockedBySharedProject(
+    userId: number,
+    shouldLog: ShouldLog,
+): Promise<boolean> {
+    const blockers = await findUserPurgeBlockers(userId);
+    if (blockers.blocked) logSharedProjectBlocker(userId, blockers, shouldLog);
+    return blockers.blocked;
+}
+
+async function processUser(
     userId: number,
     frozenTime: Date | undefined,
     now: Date,
+    shouldLog: ShouldLog,
+    recordFiles: (result: FileDeletionReconciliationResult) => void,
 ): Promise<UserPurgeOutcome> {
-    const blockers = await findUserPurgeBlockers(userId);
-    if (blockers.blocked) {
-        logSharedProjectBlocker(userId, blockers);
-        return USER_PURGE_OUTCOME.BLOCKED_BY_SHARED_PROJECT;
-    }
-
     try {
         await markUserFilesDeleting(userId, now);
+        // Recorded at once, so a later failure of this account cannot hide it.
+        recordFiles(await reconcileDeletingFiles({
+            userId,
+            now: frozenTime,
+            limit: PURGE_FILE_BATCH_LIMIT,
+        }));
+
+        const outcome = await hardDeleteUserIfReady(userId, now);
+        if (outcome === USER_PURGE_OUTCOME.PURGED) return outcome;
+        return (await isBlockedBySharedProject(userId, shouldLog))
+            ? USER_PURGE_OUTCOME.BLOCKED_BY_SHARED_PROJECT
+            : outcome;
     } catch (error) {
         if (!(error instanceof DeletionBlocked)) throw error;
-        if (shouldWarn(userId, error.message)) {
-            console.warn("USER_PURGE_BLOCKED", { userId, reason: error.message });
+        const outcome = OUTCOME_BY_REASON[error.reason];
+        if (
+            outcome !== USER_PURGE_OUTCOME.ALREADY_PURGED &&
+            shouldLog(userId, error.reason)
+        ) {
+            console.warn("USER_PURGE_BLOCKED", {
+                userId,
+                outcome,
+                reason: error.reason,
+            });
         }
-        return USER_PURGE_OUTCOME.BLOCKED_BY_SHARED_PROJECT;
+        return outcome;
     }
-    await reconcileDeletingFiles({
-        userId,
-        now: frozenTime,
-        limit: PURGE_FILE_BATCH_LIMIT,
-    });
+}
 
-    if (await hardDeleteUserIfReady(userId, now)) {
-        return USER_PURGE_OUTCOME.PURGED;
+/** Reads one indexed row. Losing this hint must not fail a finished run. */
+async function findOldestDueAge(now: Date): Promise<number | null> {
+    try {
+        const oldest = await prisma.user.findFirst({
+            where: {
+                status: USER_LIFECYCLE_STATUS.DELETED,
+                deletedAt: { not: null },
+                purgeAfter: { lte: now },
+            },
+            orderBy: { purgeAfter: "asc" },
+            select: { purgeAfter: true },
+        });
+        if (!oldest?.purgeAfter) return null;
+        return Math.floor((now.getTime() - oldest.purgeAfter.getTime()) / 1000);
+    } catch (error) {
+        console.error("USER_PURGE_BACKLOG_UNKNOWN", { code: purgeErrorCode(error) });
+        return null;
     }
-
-    const remainingBlockers = await findUserPurgeBlockers(userId);
-    if (remainingBlockers.blocked) {
-        logSharedProjectBlocker(userId, remainingBlockers);
-        return USER_PURGE_OUTCOME.BLOCKED_BY_SHARED_PROJECT;
-    }
-
-    return USER_PURGE_OUTCOME.WAITING_FOR_FILES;
 }
 
 export async function purgeDeletedUsers(
     options: UserPurgeOptions = {},
 ): Promise<UserPurgeResult> {
     const now = options.now ?? new Date();
-    const users = await findDueDeletedUsers(now, normalizeLimit(options.limit));
+    const limit = normalizeLimit(options.limit, DEFAULT_PURGE_LIMIT);
+    const processLimit = normalizeLimit(options.processLimit, limit);
+    const schedule = options.schedule ?? processSchedule;
+    const page = await findPurgeCandidates(now, limit, schedule.last);
+    const shouldLog = createPurgeLogBudget();
+    const counts = emptyPurgeCounts();
+    const files: FileDeletionReconciliationResult = { scanned: 0, completed: 0, failed: 0 };
+    const recordFiles = (result: FileDeletionReconciliationResult): void => {
+        files.scanned += result.scanned;
+        files.completed += result.completed;
+        files.failed += result.failed;
+    };
     const purgedUserIds: number[] = [];
-    let waitingForFiles = 0;
-    let blockedBySharedProjects = 0;
-    let failed = 0;
+    let scanned = 0;
+    let processed = 0;
 
-    for (const user of users) {
+    for (const candidate of page.candidates) {
+        if (processed >= processLimit) break;
+        // Move on first, so no outcome of this account can hold back the next.
+        schedule.last = candidate;
+        scanned += 1;
+        const { id: userId } = candidate;
+        let outcome: UserPurgeOutcome;
         try {
-            const outcome = await purgeOneUser(user.id, options.now, now);
-            if (outcome === USER_PURGE_OUTCOME.PURGED) {
-                purgedUserIds.push(user.id);
-            } else if (
-                outcome === USER_PURGE_OUTCOME.BLOCKED_BY_SHARED_PROJECT
-            ) {
-                blockedBySharedProjects += 1;
+            if (await isBlockedBySharedProject(userId, shouldLog)) {
+                outcome = USER_PURGE_OUTCOME.BLOCKED_BY_SHARED_PROJECT;
             } else {
-                waitingForFiles += 1;
+                processed += 1;
+                outcome = await processUser(userId, options.now, now, shouldLog, recordFiles);
             }
-        } catch {
-            failed += 1;
-            console.error("USER_PURGE_FAILED", { userId: user.id });
+        } catch (error) {
+            outcome = USER_PURGE_OUTCOME.FAILED;
+            const code = purgeErrorCode(error);
+            if (shouldLog(userId, `failed:${code}`)) {
+                console.error("USER_PURGE_FAILED", { userId, code });
+            }
         }
+        counts[COUNTER_BY_OUTCOME[outcome]] += 1;
+        if (outcome === USER_PURGE_OUTCOME.PURGED) purgedUserIds.push(userId);
     }
 
     if (purgedUserIds.length > 0) {
-        await invalidateDashboardStats(purgedUserIds);
+        // The accounts are gone. A stale cache entry expires by itself.
+        await invalidateDashboardStats(purgedUserIds).catch((error: unknown) => {
+            console.error("USER_PURGE_CACHE_FAILED", { code: purgeErrorCode(error) });
+        });
     }
 
     return {
-        scanned: users.length,
-        purged: purgedUserIds.length,
-        waitingForFiles,
-        blockedBySharedProjects,
-        failed,
+        scanned,
+        processed,
+        ...counts,
+        fileReconciliation: files,
+        scanBudgetExhausted: page.more && scanned === limit,
+        moreCandidates: page.more || scanned < page.candidates.length,
+        oldestDueAgeSeconds: await findOldestDueAge(now),
     };
 }

@@ -15,6 +15,7 @@ function getRetryDelayMs(completedAttempts: number): number {
 
 export async function scheduleFileDeletionRetry(
     id: number,
+    userId: number,
     error: unknown,
     clock?: DeletionClock,
     selectedAt?: Date,
@@ -23,6 +24,7 @@ export async function scheduleFileDeletionRetry(
         const file = await tx.userFile.findFirst({
             where: {
                 id,
+                userId,
                 deletionStatus: FILE_DELETION_STATUS.DELETING,
             },
             select: { deletionAttempts: true, deletionLastError: true, deletionNextAttemptAt: true },
@@ -40,6 +42,7 @@ export async function scheduleFileDeletionRetry(
         const result = await tx.userFile.updateMany({
             where: {
                 id,
+                userId,
                 deletionStatus: FILE_DELETION_STATUS.DELETING,
                 deletionAttempts: file.deletionAttempts,
                 deletionLastError: file.deletionLastError,

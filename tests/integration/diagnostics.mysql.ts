@@ -559,3 +559,96 @@ it("D05 projects safe categories and matches worker selection on the same rows",
         await prisma.$disconnect();
     }
 }, 30000);
+
+it("assesses quota differences per account without proposing a repair", async () => {
+    const root = await mkdtemp(join(tmpdir(), "integrity-"));
+    const ids: number[] = [];
+    const account = async (recorded: number) => {
+        const { id } = await db.user.create({ data: {
+            name: "assessed", email: `assessed-${ids.length}@example.invalid`, password: "disabled",
+            storageUsedBytes: BigInt(recorded),
+        } });
+        ids.push(id);
+        return id;
+    };
+    const add = (userId: number, storagePath: string, fileSize: number, attached: [string, number][] = []) =>
+        db.userFile.create({ data: {
+            userId, storagePath, fileSize, fileExtension: "pdf", originalFileName: "private-fixture",
+            attachmentFiles: { create: attached.map(([filePath, size]) => ({
+                filePath, fileSize: size, fileName: "private-fixture", mimeType: "application/pdf",
+            })) },
+        } });
+    try {
+        const legacy = await account(30810);
+        await add(legacy, "documents/assess-legacy", 0, [["attachments/assess-a", 20681], ["attachments/assess-b", 169609]]);
+        await add(legacy, "documents/assess-new", 30810);
+        const shared = [await account(4), await account(4)];
+        for (const id of shared) await add(id, "documents/assess-shared", 4);
+        const clean = await account(3);
+        await add(clean, "documents/assess-clean", 3);
+
+        const rows = () => Promise.all([
+            db.user.findMany({ where: { id: { in: ids } } }), db.userFile.findMany({ where: { userId: { in: ids } } }),
+        ]);
+        const before = await rows();
+        interface Assessment { userId: number; classification: string; [key: string]: unknown }
+        const read = (flags: string[], code?: number) => {
+            const { metrics } = inspect(["--sample-limit=100", ...flags], code).D09;
+            const list = metrics.accountAssessments as Assessment[];
+            return { metrics, of: (id: number) => list.find((item) => item.userId === id) };
+        };
+        const quick = read([]);
+        expect(quick.of(legacy)).toMatchObject({
+            classification: "LEGACY_OR_AMBIGUOUS",
+            reasons: ["LEGACY_ZERO_SIZE", "RECORDED_BELOW_LOGICAL"],
+            recorded: "30810", activePrimary: "30810", activeAttachments: "190290", deleting: "0",
+            logical: "221100", difference: "-190290", legacyZero: 1, legacyZeroWithAttachments: 1,
+            physicalEvidence: "NOT_INSPECTED", missingFiles: null, manualRepairReviewable: false,
+        });
+        // Both uploaders are named even though their balances match the metadata.
+        for (const id of shared) {
+            expect(quick.of(id)).toMatchObject({ classification: "SHARED_REFERENCES", difference: "0", logical: "4" });
+        }
+        expect(quick.of(clean)).toBeUndefined();
+
+        for (const dir of ["documents", "reports", "attachments"]) await mkdir(join(root, dir));
+        await writeFile(join(root, "documents/assess-new"), Buffer.alloc(30810));
+        await writeFile(join(root, "documents/assess-clean"), "abc");
+        const deep = read(["--mode=deep", "--storage-root=" + root], 2);
+        expect(deep.of(legacy)).toMatchObject({
+            physicalEvidence: "INCOMPLETE", missingFiles: 1, unconfirmedMissing: 2, manualRepairReviewable: false,
+        });
+        // Attachments could not be verified, so nothing is reported as consistent.
+        expect(deep.of(clean)).toMatchObject({ classification: "INCOMPLETE_INSPECTION" });
+        const limited = inspect(["--sample-limit=1"]).D09.metrics;
+        expect(limited.accountAssessments).toHaveLength(1);
+        for (const key of ["recordedBytes", "logicalBytes", "accountClassifications", "accountsNeedingInvestigation"]) {
+            expect(limited[key]).toEqual(quick.metrics[key]);
+        }
+        expect(await rows()).toEqual(before);
+    } finally {
+        await db.user.deleteMany({ where: { id: { in: ids } } });
+        await rm(root, { recursive: true, force: true });
+    }
+}, 30000);
+
+it("names every kind of pending deletion per account", async () => {
+    const { id: userId } = await db.user.create({ data: {
+        name: "pending", email: "pending@example.invalid", password: "disabled", storageUsedBytes: 6,
+    } });
+    try {
+        const markers = ["V1:ADMITTED", "V1:RETRY", "V1:RETENTION", "REVIEW:FILE_SHARED_REFERENCE", null, "/private-fixture/old"];
+        await db.userFile.createMany({ data: markers.map((deletionLastError, i) => ({
+            userId, storagePath: "documents/pending-" + i, fileSize: 1, fileExtension: "pdf",
+            originalFileName: "private-fixture", deletionStatus: "deleting", deletionLastError,
+        })) });
+        const list = inspect(["--sample-limit=100"]).D09.metrics.accountAssessments as Record<string, unknown>[];
+        expect(list.find((item) => item.userId === userId)).toMatchObject({
+            classification: "PENDING_DELETION", difference: "0", outstandingRelease: "6", largestRelease: "1",
+            pendingDeletions: 6, pendingRetry: 1, pendingRetention: 1, pendingReview: 1, pendingUnverified: 2,
+            manualRepairReviewable: false, needsInvestigation: true,
+        });
+    } finally {
+        await db.user.delete({ where: { id: userId } });
+    }
+}, 30000);

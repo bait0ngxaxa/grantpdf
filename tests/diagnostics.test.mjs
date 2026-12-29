@@ -592,3 +592,124 @@ it.each([0, 10])("retains aggregate D05 evidence with sample limit %d", async li
     expect(report.exitCode).toBe(1);
     for (const format of ["text", "json"]) expect(render(report, format)).toContain("manualReviewRequired");
 });
+
+describe("account evidence on real files", () => {
+    // [state, metadata bytes, stored bytes or null when absent, stored as attachment]
+    async function assessed(files, account, { flags = [], capacity, setup } = {}) {
+        const root = await mkdtemp(join(tmpdir(), "assessment-"));
+        try {
+            for (const folder of ["documents", "attachments", "reports"]) await mkdir(join(root, folder));
+            const references = { primary: [], attachment: [] };
+            for (const [id, [state, bytes, stored, attachment]] of files.entries()) {
+                const path = (attachment ? "attachments/" : "documents/") + id;
+                if (stored !== null) await writeFile(join(root, path), "x".repeat(stored));
+                references[attachment ? "attachment" : "primary"].push({
+                    id, userId: 1, path, state, bytes: String(bytes), attachment, parent: 1,
+                });
+            }
+            await setup?.(root, references);
+            const before = await readdir(root, { recursive: true });
+            const { c, report } = await fixtureChecks(
+                ["--mode=deep", "--storage-root=" + root, ...flags],
+                {
+                    "t.storagePath AS path": references.primary,
+                    "t.filePath AS path": references.attachment,
+                    "t.storage_used_bytes": [{
+                        id: 1, recorded: "100", activeBytes: "0", deletingBytes: "0",
+                        largestRelease: "0", outstanding: "0", ...account,
+                    }],
+                },
+                capacity,
+            );
+            expect(await readdir(root, { recursive: true })).toEqual(before);
+            return { c, report, item: c.D09.metrics.accountAssessments[0], metrics: c.D09.metrics };
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    }
+    const pending = (bytes, extra) => ({
+        deletingBytes: String(bytes), outstanding: String(bytes), largestRelease: String(bytes),
+        pendingFiles: "1", ...extra,
+    });
+
+    it.each([
+        ["a smaller file", 3, false, "DELETING_FILE_SIZE_MISMATCH"],
+        ["a missing file", null, false, "DELETING_FILE_MISSING"],
+        ["a smaller attachment", 3, true, "DELETING_FILE_SIZE_MISMATCH"],
+        ["a missing attachment", null, true, "DELETING_FILE_MISSING"],
+        ["a matching file", 70, false, "PENDING_DELETION"],
+    ])("never offers a repair review while deleting %s", async (_name, stored, attachment, reason) => {
+        const { c, item } = await assessed([["deleting", 70, stored, attachment]], pending(70));
+        expect(item).toMatchObject({
+            classification: "PENDING_DELETION", physicalEvidence: "COMPLETE", difference: 30n,
+            pendingDeletions: 1, outstandingRelease: 70n, missingFiles: 0, sizeMismatches: 0,
+            manualRepairReviewable: false, needsInvestigation: true,
+        });
+        expect(item.reasons).toEqual(expect.arrayContaining(["PENDING_DELETION", "RECORDED_ABOVE_LOGICAL", reason]));
+        // Unfinished deletions are not missing or mismatched active files.
+        expect(c.D06.findingCount).toBe(0);
+        expect(c.D08.metrics.sizeMismatch).toBeUndefined();
+        expect(c.D09.metrics.deletingUnobserved).toBe(stored === null ? 1 : undefined);
+    });
+
+    it("counts a deletion of zero bytes and one with matching totals", async () => {
+        expect((await assessed([["deleting", 0, 0]], pending(0))).item).toMatchObject({
+            deleting: 0n, reasons: ["PENDING_DELETION", "RECORDED_ABOVE_LOGICAL"], manualRepairReviewable: false,
+        });
+        expect((await assessed([["deleting", 100, 100]], pending(100))).item).toMatchObject({
+            difference: 0n, reasons: ["PENDING_DELETION"], manualRepairReviewable: false, needsInvestigation: true,
+        });
+    });
+
+    it("offers a review for a plain active mismatch only after a complete deep scan", async () => {
+        const files = [["active", 90, 90]];
+        const account = { activeBytes: "90" };
+        expect((await assessed(files, account)).item).toMatchObject({
+            classification: "RECORDED_ABOVE_LOGICAL", physicalEvidence: "COMPLETE", manualRepairReviewable: true,
+        });
+        expect((await assessed(files, { activeBytes: "100" })).metrics).toMatchObject({
+            accountClassifications: { CONSISTENT: 1 }, accountAssessments: [],
+        });
+        expect((await assessed([["active", 90, 5]], account)).item).toMatchObject({
+            classification: "LEGACY_OR_AMBIGUOUS", manualRepairReviewable: false,
+        });
+        expect((await assessed([["active", 80, 80], ["active", 10, null]], account)).item).toMatchObject({
+            classification: "MISSING_PHYSICAL_EVIDENCE", manualRepairReviewable: false,
+        });
+    });
+
+    it.each([
+        ["an unavailable folder", { setup: (root) => rm(join(root, "reports"), { recursive: true }) }],
+        ["exhausted path capacity", { capacity: 1 }],
+        ["an unresolved reference", { setup: (_root, { primary }) => primary.push({ ...primary[0], id: 9, userId: 2, path: "../outside" }) }],
+    ])("withholds the review after %s", async (_name, options) => {
+        const { item, report } = await assessed([["active", 45, 45], ["active", 45, 45]], { activeBytes: "90" }, options);
+        expect(item).toMatchObject({ classification: "INCOMPLETE_INSPECTION", manualRepairReviewable: false });
+        expect(report.exitCode).toBe(2);
+    });
+});
+
+it("withdraws a review when the account scan stops after the first page", async () => {
+    const root = await mkdtemp(join(tmpdir(), "assessment-"));
+    try {
+        for (const folder of ["documents", "attachments", "reports"]) await mkdir(join(root, folder));
+        await writeFile(join(root, "documents/a"), "abc");
+        const options = parse(["--mode=deep", "--batch-size=1", "--storage-root=" + root]);
+        const c = createChecks(options);
+        let pages = 0;
+        await inspectDatabase(async (q) => {
+            if (q.sql.includes("t.storagePath AS path"))
+                return q.sql.includes("t.id>") ? [] : [{ id: 1, userId: 1, path: "documents/a", state: "active", bytes: "3" }];
+            if (!q.sql.includes("t.storage_used_bytes")) return [];
+            if (pages++) throw Error("connection lost");
+            return [{ id: 1, recorded: "5", activeBytes: "3", deletingBytes: "0", largestRelease: "0", outstanding: "0" }];
+        }, c, options, new AbortController().signal);
+        expect(pages).toBe(2);
+        expect(c.D09.executionStatus).toBe("INCOMPLETE");
+        expect(c.D09.metrics.accountAssessments).toMatchObject([{
+            physicalEvidence: "COMPLETE", difference: 2n, classification: "INCOMPLETE_INSPECTION", manualRepairReviewable: false,
+        }]);
+    } finally {
+        await rm(root, { recursive: true, force: true });
+    }
+});

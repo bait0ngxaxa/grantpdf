@@ -1,26 +1,38 @@
 import type { Prisma } from "@prisma/client";
-import { prisma } from "@/lib/server/db";
 import {
     STORAGE_QUOTA,
     USER_LIFECYCLE_STATUS,
 } from "@/lib/shared/constants";
+import { DeletionBlocked } from "./fileService/deletionState";
 
+/**
+ * Required on purpose: a balance may only change in the transaction that also
+ * writes the file metadata it accounts for.
+ */
 type StorageQuotaClient = Pick<Prisma.TransactionClient, "user">;
 
-function toStorageBytes(bytes: number): bigint | null {
-    if (!Number.isSafeInteger(bytes) || bytes <= 0) return null;
+/**
+ * Callers skip the balance update for an empty set of bytes. Reaching this with
+ * zero or a malformed size is a programming error, never a full quota.
+ */
+function toStorageBytes(bytes: number | bigint): bigint {
+    if (
+        (typeof bytes === "number" && !Number.isSafeInteger(bytes)) ||
+        bytes <= 0
+    ) {
+        throw new RangeError("INVALID_STORAGE_BYTES");
+    }
     return BigInt(bytes);
 }
 
+/** Returns false only when the account is unavailable or the quota is full. */
 export async function reserveStorageQuota(
     userId: number,
     bytes: number,
-    client: StorageQuotaClient = prisma,
+    client: StorageQuotaClient,
 ): Promise<boolean> {
     const requestedBytes = toStorageBytes(bytes);
-    if (requestedBytes === null || requestedBytes > STORAGE_QUOTA.MAX_BYTES) {
-        return false;
-    }
+    if (requestedBytes > STORAGE_QUOTA.MAX_BYTES) return false;
 
     const result = await client.user.updateMany({
         where: {
@@ -41,13 +53,16 @@ export async function reserveStorageQuota(
     return result.count === 1;
 }
 
+/**
+ * Throws instead of clamping when the balance cannot cover the release, so the
+ * surrounding transaction rolls back and the drift stays visible for review.
+ */
 export async function releaseStorageQuota(
     userId: number,
-    bytes: number,
-    client: StorageQuotaClient = prisma,
+    bytes: number | bigint,
+    client: StorageQuotaClient,
 ): Promise<void> {
     const requestedBytes = toStorageBytes(bytes);
-    if (requestedBytes === null) return;
 
     const result = await client.user.updateMany({
         where: {
@@ -64,6 +79,6 @@ export async function releaseStorageQuota(
     });
 
     if (result.count !== 1) {
-        throw new Error("STORAGE_QUOTA_RELEASE_FAILED");
+        throw new DeletionBlocked("STORAGE_QUOTA_RELEASE_FAILED");
     }
 }

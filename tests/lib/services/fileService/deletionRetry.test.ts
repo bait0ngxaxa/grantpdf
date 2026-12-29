@@ -35,12 +35,13 @@ describe("file deletion retry scheduling", () => {
         const now = new Date("2026-07-20T01:00:00.000Z");
 
         await expect(
-            scheduleFileDeletionRetry(11, new Error("storage unavailable"), now),
+            scheduleFileDeletionRetry(11, 7, new Error("storage unavailable"), now),
         ).resolves.toBe(true);
 
         expect(mocks.updateMany).toHaveBeenCalledWith({
             where: {
                 id: 11,
+                userId: 7,
                 deletionStatus: FILE_DELETION_STATUS.DELETING,
                 deletionAttempts: 0,
                 deletionLastError: null,
@@ -58,7 +59,7 @@ describe("file deletion retry scheduling", () => {
         mocks.findFirst.mockResolvedValue({ deletionAttempts: 3 });
         const now = new Date("2026-07-20T01:00:00.000Z");
 
-        await scheduleFileDeletionRetry(12, "quota unavailable", now);
+        await scheduleFileDeletionRetry(12, 7, "quota unavailable", now);
 
         expect(mocks.updateMany).toHaveBeenCalledWith(
             expect.objectContaining({
@@ -74,7 +75,7 @@ describe("file deletion retry scheduling", () => {
             deletionAttempts: 1, deletionLastError: marker,
             deletionNextAttemptAt: marker.startsWith("REVIEW:") ? null : new Date(200),
         });
-        expect(await scheduleFileDeletionRetry(11, Error("late"), new Date(100))).toBe(false);
+        expect(await scheduleFileDeletionRetry(11, 7, Error("late"), new Date(100))).toBe(false);
         expect(mocks.updateMany).not.toHaveBeenCalled();
     });
 
@@ -82,7 +83,7 @@ describe("file deletion retry scheduling", () => {
         mocks.findFirst.mockResolvedValue({
             deletionAttempts: 1, deletionLastError: "V1:RETENTION", deletionNextAttemptAt: new Date(200),
         });
-        expect(await scheduleFileDeletionRetry(11, Error("late"), () => new Date(300), new Date(100))).toBe(false);
+        expect(await scheduleFileDeletionRetry(11, 7, Error("late"), () => new Date(300), new Date(100))).toBe(false);
         expect(mocks.updateMany).not.toHaveBeenCalled();
     });
 
@@ -90,7 +91,7 @@ describe("file deletion retry scheduling", () => {
         mocks.findFirst.mockResolvedValue(null);
 
         await expect(
-            scheduleFileDeletionRetry(13, new Error("late failure")),
+            scheduleFileDeletionRetry(13, 7, new Error("late failure")),
         ).resolves.toBe(false);
         expect(mocks.updateMany).not.toHaveBeenCalled();
     });

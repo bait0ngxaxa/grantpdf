@@ -1,5 +1,8 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
+import { USER_LIFECYCLE_STATUS } from "@/lib/shared/constants";
+import { DeletionBlocked } from "../fileService/deletionState";
+import { readAccountLifecycle } from "./accountLifecycle";
 
 export interface UserPurgeBlockers {
     blocked: boolean;
@@ -7,6 +10,27 @@ export interface UserPurgeBlockers {
     hasCoOwners: boolean;
     hasForeignFiles: boolean;
     hasForeignReports: boolean;
+}
+
+export interface PurgeAccount {
+    storageUsedBytes: bigint;
+}
+
+/**
+ * Rechecks the lifecycle inside a deletion transaction, at the full precision
+ * stored by MySQL. The caller already holds the user row lock.
+ */
+export async function assertPurgeDue(
+    tx: Prisma.TransactionClient,
+    userId: number,
+    now: Date,
+): Promise<PurgeAccount> {
+    const account = await readAccountLifecycle(tx, userId, now);
+    if (account?.status !== USER_LIFECYCLE_STATUS.DELETED || !account.due) {
+        throw new DeletionBlocked("PURGE_NOT_ELIGIBLE");
+    }
+    if (!account.ordered) throw new DeletionBlocked("PURGE_LIFECYCLE_INVALID");
+    return { storageUsedBytes: account.storageUsedBytes };
 }
 
 export function buildNoSharedProjectDataWhere(

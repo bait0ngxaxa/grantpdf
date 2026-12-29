@@ -185,6 +185,7 @@ describe("user-docs [id] route DELETE", () => {
         expect(mockedMarkFileDeleted).not.toHaveBeenCalled();
         expect(mockedScheduleFileDeletionRetry).toHaveBeenCalledWith(
             11,
+            1,
             expect.objectContaining({ message: "EACCES" }),
         );
     });
@@ -216,6 +217,7 @@ describe("user-docs [id] route DELETE", () => {
         expect(mockedMarkFileDeleted).toHaveBeenCalledWith(11, 1);
         expect(mockedScheduleFileDeletionRetry).toHaveBeenCalledWith(
             11,
+            1,
             expect.objectContaining({ message: "DB_UNAVAILABLE" }),
         );
     });

@@ -9,6 +9,7 @@ import { FILE_DELETION_STATUS } from "../../lib/shared/constants/fileDeletionSta
 import { NOTIFICATION_AUDIENCE, NOTIFICATION_TYPE } from "../../lib/notifications/constants.ts";
 import { ROLES } from "../../lib/shared/constants/roles.ts";
 import { storageChecks } from "./storage.mjs";
+import { createAssessments } from "./quotaAssessment.mjs";
 
 const { sql } = Prisma;
 const documents = [
@@ -22,6 +23,16 @@ const documents = [
 ];
 const states = ["processing", "completed", "failed", "recovery_required"];
 const safe = (set, value) => (Object.values(set).includes(value) ? value : "unknown");
+/** Stable category of deletion_last_error. The raw text may hold a path. */
+const marker = (table) => sql`CASE
+ WHEN ${table}.deletion_last_error IS NULL THEN 'none'
+ WHEN ${table}.deletion_last_error LIKE ${REVIEW + "%"} THEN 'review'
+ WHEN CAST(${table}.deletion_last_error AS BINARY)=CAST(${ADMITTED} AS BINARY) THEN 'admitted'
+ WHEN CAST(${table}.deletion_last_error AS BINARY)=CAST(${RETRY} AS BINARY) THEN 'retry'
+ WHEN CAST(${table}.deletion_last_error AS BINARY)=CAST(${RETENTION} AS BINARY) THEN 'retention'
+ WHEN ${table}.deletion_last_error LIKE 'V%:%' THEN 'unknown'
+ ELSE 'legacy'
+END`;
 const expired = sql`t.deleted_at IS NOT NULL AND t.purge_after<=NOW(6)`;
 
 /**
@@ -187,7 +198,8 @@ export async function inspectDatabase(read, c, options, signal, pathCapacity) {
                 users.count("softDeleted");
                 if (!r.removed || !r.scheduled || r.backwards)
                     users.issue("missingOrInvalidDeletion", { userId });
-                if (r.removed && r.scheduled) users.count(r.due ? "eligible" : "waiting");
+                // The worker refuses a reversed pair, so it is neither eligible nor waiting.
+                else users.count(r.due ? "eligible" : "waiting");
             } else if (r.removed || r.scheduled || r.actor)
                 users.issue("unexpectedDeletionFields", { userId });
         },
@@ -231,15 +243,7 @@ FROM Project t LEFT JOIN User u ON u.id=t.userId LEFT JOIN Program p ON p.id=t.p
         sql`EXISTS(SELECT 1 FROM ProjectReport pr WHERE pr.fileId=t.id) AS linkedReport,
 t.userId,t.projectId,t.downloadStatus,t.deletion_status AS state,t.deletion_attempts AS attempts,
 t.deletion_next_attempt_at IS NOT NULL AS scheduled,t.deletion_next_attempt_at<=NOW(6) AS ready,
-CASE
- WHEN t.deletion_last_error IS NULL THEN 'none'
- WHEN t.deletion_last_error LIKE ${REVIEW + "%"} THEN 'review'
- WHEN CAST(t.deletion_last_error AS BINARY)=CAST(${ADMITTED} AS BINARY) THEN 'admitted'
- WHEN CAST(t.deletion_last_error AS BINARY)=CAST(${RETRY} AS BINARY) THEN 'retry'
- WHEN CAST(t.deletion_last_error AS BINARY)=CAST(${RETENTION} AS BINARY) THEN 'retention'
- WHEN t.deletion_last_error LIKE 'V%:%' THEN 'unknown'
- ELSE 'legacy'
-END AS marker,
+${marker(sql`t`)} AS marker,
 (t.updated_at IS NULL OR t.updated_at<=NOW(6)-INTERVAL 5 MINUTE) AS stale,
 p.userId AS owner,p.deleted_at IS NOT NULL AS archived,t.created_at>p.deleted_at AS late,
 u.status AS uploader,IF(u.deleted_at IS NULL,NULL,u.purge_after<=NOW(6)) AS due
@@ -368,8 +372,9 @@ FROM UserFile t LEFT JOIN Project p ON p.id=t.projectId LEFT JOIN User u ON u.id
         largestReleaseBytes: 0n,
         outstandingReleaseBytes: 0n,
     };
+    const assessments = createAssessments(options.sampleLimit);
     quota.metrics.logicalQuotaComplete = false;
-    quota.metrics.logicalQuotaComplete = await scan(
+    const quotaScanComplete = await scan(
         "quota",
         [quota],
         sql`
@@ -377,18 +382,37 @@ CAST(t.storage_used_bytes AS CHAR) AS recorded,
 CAST(COALESCE(q.activeBytes,0) AS CHAR) AS activeBytes,
 CAST(COALESCE(q.deletingBytes,0) AS CHAR) AS deletingBytes,
 CAST(COALESCE(q.largestRelease,0) AS CHAR) AS largestRelease,
-CAST(COALESCE(q.outstanding,0) AS CHAR) AS outstanding,q.uncertain,q.missingMetadata
+CAST(COALESCE(q.outstanding,0) AS CHAR) AS outstanding,q.uncertain,q.missingMetadata,
+CAST(COALESCE(q.activePrimary,0) AS CHAR) AS activePrimary,
+CAST(COALESCE(q.activeAttachments,0) AS CHAR) AS activeAttachments,
+CAST(COALESCE(q.legacyZero,0) AS CHAR) AS legacyZero,
+CAST(COALESCE(q.legacyZeroAttached,0) AS CHAR) AS legacyZeroAttached,
+CAST(COALESCE(q.pendingFiles,0) AS CHAR) AS pendingFiles,
+CAST(COALESCE(q.pendingReview,0) AS CHAR) AS pendingReview,
+CAST(COALESCE(q.pendingRetry,0) AS CHAR) AS pendingRetry,
+CAST(COALESCE(q.pendingRetention,0) AS CHAR) AS pendingRetention,
+CAST(COALESCE(q.pendingUnverified,0) AS CHAR) AS pendingUnverified
 FROM User t
 JOIN LATERAL (
  SELECT SUM(IF(BINARY f.deletion_status='active',a.bytes,0)) AS activeBytes,
  SUM(IF(BINARY f.deletion_status='deleting',a.bytes,0)) AS deletingBytes,
  MAX(IF(BINARY f.deletion_status='deleting',GREATEST(a.bytes,0),0)) AS largestRelease,
  SUM(IF(BINARY f.deletion_status='deleting',GREATEST(a.bytes,0),0)) AS outstanding,
+ SUM(IF(BINARY f.deletion_status='active',CAST(f.file_size AS DECIMAL(40,0)),0)) AS activePrimary,
+ SUM(IF(BINARY f.deletion_status='active',a.attached,0)) AS activeAttachments,
+ SUM(BINARY f.deletion_status='active' AND f.file_size=0) AS legacyZero,
+ SUM(BINARY f.deletion_status='active' AND f.file_size=0 AND a.items>0) AS legacyZeroAttached,
+ SUM(BINARY f.deletion_status='deleting') AS pendingFiles,
+ SUM(BINARY f.deletion_status='deleting' AND ${marker(sql`f`)}='review') AS pendingReview,
+ SUM(BINARY f.deletion_status='deleting' AND ${marker(sql`f`)}='retry') AS pendingRetry,
+ SUM(BINARY f.deletion_status='deleting' AND ${marker(sql`f`)}='retention') AS pendingRetention,
+ SUM(BINARY f.deletion_status='deleting' AND ${marker(sql`f`)} IN ('none','unknown','legacy')) AS pendingUnverified,
  MAX(f.file_size=0 OR a.invalidSize OR BINARY f.deletion_status NOT IN ('active','deleting')) AS uncertain,
  MAX(f.file_size IS NULL OR f.deletion_status IS NULL OR a.missingSize) AS missingMetadata
  FROM UserFile f
  JOIN LATERAL (
  SELECT CAST(f.file_size AS DECIMAL(40,0))+COALESCE(SUM(x.fileSize),0) AS bytes,
+ COALESCE(SUM(x.fileSize),0) AS attached, COUNT(*) AS items,
  COALESCE(MIN(x.fileSize),1)<=0 AS invalidSize, COUNT(x.fileSize)<>COUNT(*) AS missingSize
  FROM AttachmentFile x WHERE x.userFileId=f.id
  ) a ON TRUE
@@ -398,6 +422,7 @@ JOIN LATERAL (
             if (r.missingMetadata || r.recorded === null) {
                 quota.issue("missingMetadata", { userId: r.id });
                 quota.partial("missing quota metadata");
+                assessments.add(r, disk.account(r.id));
                 return;
             }
             const recorded = BigInt(r.recorded);
@@ -406,6 +431,7 @@ JOIN LATERAL (
             const logical = active + deleting;
             const largestRelease = BigInt(r.largestRelease);
             const outstanding = BigInt(r.outstanding);
+            assessments.add(r, disk.account(r.id));
             totals.recordedBytes += recorded;
             totals.activeLogicalBytes += active;
             totals.deletingLogicalBytes += deleting;
@@ -442,9 +468,10 @@ JOIN LATERAL (
             );
         },
     );
-    if (quota.metrics.missingMetadata) quota.metrics.logicalQuotaComplete = false;
+    quota.metrics.logicalQuotaComplete = quotaScanComplete && !quota.metrics.missingMetadata;
     if (quota.metrics.logicalQuotaComplete) Object.assign(quota.metrics, totals);
     else quota.metrics.partialTotals = totals;
+    Object.assign(quota.metrics, assessments.report(quotaScanComplete));
 
     await scan(
         "reportFiles",

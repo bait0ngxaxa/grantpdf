@@ -74,7 +74,7 @@ export async function DELETE(
                 throw new DeletionBlocked("FINAL_STATE_CHANGED");
             }
         } catch (error: unknown) {
-            await scheduleFileDeletionRetry(docId, error).catch(
+            await scheduleFileDeletionRetry(docId, guard.userId, error).catch(
                 () => {
                     console.error("Failed to schedule file deletion retry:", {
                         fileId: docId,

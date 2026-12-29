@@ -2,7 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
     transaction: vi.fn(),
-    userFindMany: vi.fn(),
+    candidates: vi.fn(),
+    userFindFirst: vi.fn(),
+    pendingFiles: vi.fn(),
     projectFindMany: vi.fn(),
     userDeleteMany: vi.fn(),
     auditCreate: vi.fn(),
@@ -15,8 +17,9 @@ vi.mock("@/lib/server/db", () => ({
     prisma: {
         $transaction: mocks.transaction,
         user: {
-            findMany: mocks.userFindMany,
+            findFirst: mocks.userFindFirst,
         },
+        $queryRaw: mocks.candidates,
         project: {
             findMany: mocks.projectFindMany,
         },
@@ -39,10 +42,15 @@ const mockedTransaction = vi.mocked(prisma.$transaction);
 
 function createTransactionClient(): Record<string, unknown> {
     return {
-        $queryRaw: vi.fn().mockResolvedValue([{ id: 7 }]),
+        // Serves the row locks and the lifecycle, which MySQL evaluates.
+        $queryRaw: vi.fn().mockResolvedValue([{
+            id: 7, status: "deleted", storageUsedBytes: BigInt(0), purgeAfter: new Date(0),
+            unscheduled: 0, ordered: 1, due: 1, fractional: 0,
+        }]),
         user: {
             deleteMany: mocks.userDeleteMany,
         },
+        userFile: { count: mocks.pendingFiles },
         auditLog: {
             create: mocks.auditCreate,
         },
@@ -52,7 +60,11 @@ function createTransactionClient(): Record<string, unknown> {
 describe("purgeDeletedUsers", () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        mocks.userFindMany.mockResolvedValue([{ id: 7 }]);
+        // A repeated or wrapped page is empty, as each account is due only once here.
+        mocks.candidates.mockReset().mockResolvedValue([]);
+        mocks.candidates.mockResolvedValueOnce([{ id: 7, position: "1.000000" }]);
+        mocks.userFindFirst.mockResolvedValue(null);
+        mocks.pendingFiles.mockResolvedValue(1);
         mocks.projectFindMany.mockResolvedValue([]);
         mocks.markUserFilesDeleting.mockResolvedValue(2);
         mocks.reconcileDeletingFiles.mockResolvedValue({
@@ -85,19 +97,19 @@ describe("purgeDeletedUsers", () => {
             waitingForFiles: 0,
             blockedBySharedProjects: 0,
             failed: 0,
+            processed: 1,
+            blockedByQuota: 0,
+            blockedByStorageIntegrity: 0,
+            blockedBySafetyLimit: 0,
+            noLongerEligible: 0,
+            alreadyPurged: 0,
+            scanBudgetExhausted: false,
+            moreCandidates: false,
+            oldestDueAgeSeconds: null,
+            fileReconciliation: { scanned: 2, completed: 2, failed: 0 },
         });
 
         expect(mocks.markUserFilesDeleting).toHaveBeenCalledWith(7, expect.any(Date));
-        expect(mocks.userFindMany).toHaveBeenCalledWith({
-            where: {
-                status: "deleted",
-                deletedAt: { not: null },
-                purgeAfter: { lte: now },
-            },
-            orderBy: { purgeAfter: "asc" },
-            take: 10,
-            select: { id: true },
-        });
         expect(mocks.reconcileDeletingFiles).toHaveBeenCalledWith({
             userId: 7,
             now,
@@ -164,5 +176,26 @@ describe("purgeDeletedUsers", () => {
             blockedBySharedProjects: 0,
             failed: 0,
         });
+    });
+
+    it("adds up file results without raising the account failures", async () => {
+        mocks.candidates.mockReset().mockResolvedValue([]).mockResolvedValueOnce(
+            [7, 8, 9].map((id) => ({ id, position: "1.000000" })),
+        );
+        mocks.reconcileDeletingFiles
+            .mockResolvedValueOnce({ scanned: 5, completed: 3, failed: 2 })
+            .mockRejectedValueOnce(new Error("DB_DOWN"))
+            .mockResolvedValueOnce({ scanned: 1, completed: 1, failed: 0 });
+        mocks.userDeleteMany.mockResolvedValueOnce({ count: 0 });
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+        await expect(purgeDeletedUsers()).resolves.toMatchObject({
+            scanned: 3,
+            waitingForFiles: 1,
+            failed: 1,
+            purged: 1,
+            fileReconciliation: { scanned: 6, completed: 4, failed: 2 },
+        });
+        errorSpy.mockRestore();
     });
 });
