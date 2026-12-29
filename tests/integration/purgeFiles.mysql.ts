@@ -8,6 +8,7 @@ import { parse } from "../../scripts/diagnostics/data-integrity-check.mjs";
 import { createChecks } from "../../scripts/diagnostics/report.mjs";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
+import * as admission from "@/lib/services/fileService/admission";
 import { loadAdmittedFile, markFileDeleted, markFileDeleting, markUserFilesDeleting } from "@/lib/services/fileService/admission";
 import * as storage from "@/lib/services/fileService/deletionStorage";
 import * as reconciliation from "@/lib/services/fileService/reconciliation";
@@ -322,5 +323,188 @@ describe("file reconciliation in purge results", () => {
         expect(await purge()).toMatchObject({
             waitingForFiles: 1, failed: 0, fileReconciliation: { scanned: 0, completed: 0, failed: 0 },
         });
+    });
+});
+
+describe("candidates that changed after selection", () => {
+    const load = admission.loadAdmittedFile;
+    /** Runs a change after the batch was selected and before its first file is loaded. */
+    const beforeLoad = (change: () => Promise<unknown>) =>
+        vi.spyOn(admission, "loadAdmittedFile").mockImplementationOnce(async (...args) => {
+            await change();
+            return load(...args);
+        });
+    const run = (userId: number) => reconcileDeletingFiles({ userId, now });
+    const balance = async (id: number) =>
+        (await prisma.user.findUniqueOrThrow({ where: { id } })).storageUsedBytes;
+    const loggedReason = (fileId: number, reason: string) => expect(console.error).toHaveBeenCalledWith(
+        "File deletion reconciliation failed:", { fileId, reason },
+    );
+    const isStateCheck = ([sql]: readonly unknown[]) => Array.isArray(sql) && sql.join("?").includes("AS ownerExists");
+    const nothingHandled = { scanned: 1, completed: 0, failed: 0 };
+    const unresolved = { scanned: 1, completed: 0, failed: 1 };
+
+    it.each([6, 0])("reports a record that vanished while its owner still records %i bytes", async (recorded) => {
+        const id = await createUser();
+        const file = await addAdmitted(id);
+        await prisma.user.update({ where: { id }, data: { storageUsedBytes: recorded } });
+        beforeLoad(() => prisma.userFile.delete({ where: { id: file.id } }));
+        const unlink = vi.spyOn(storage, "removeStoredFilePaths");
+        expect(await run(id)).toEqual(unresolved);
+        loggedReason(file.id, "FILE_RECORD_MISSING");
+        expect(unlink).not.toHaveBeenCalled();
+        expect(await readFile(join(root, file.storagePath))).toHaveLength(6);
+        expect(await balance(id)).toBe(BigInt(recorded));
+        expect(await prisma.userFile.count({ where: { id: file.id } })).toBe(0);
+    });
+
+    it("accepts a missing record once another worker purged the account", async () => {
+        const id = await createUser();
+        const file = await addAdmitted(id);
+        await due(id);
+        beforeLoad(async () => expect(await purge()).toMatchObject({ purged: 1 }));
+        expect(await run(id)).toEqual(nothingHandled);
+        expect(await prisma.userFile.count({ where: { id: file.id } })).toBe(0);
+        expect(await audits(id)).toBe(1);
+    });
+
+    it("leaves the file and both balances alone when the owner changed", async () => {
+        const [id, other] = [await createUser(), await createUser({ storageUsedBytes: BigInt(9) })];
+        const file = await addAdmitted(id);
+        beforeLoad(() => prisma.userFile.update({ where: { id: file.id }, data: { userId: other } }));
+        expect(await run(id)).toEqual(unresolved);
+        loggedReason(file.id, "FILE_OWNER_CHANGED");
+        expect(await fileRow(file.id)).toMatchObject({
+            userId: other, deletionStatus: "deleting", deletionLastError: "V1:ADMITTED",
+            deletionAttempts: 0, deletionNextAttemptAt: null,
+        });
+        expect([await balance(id), await balance(other)]).toEqual([BigInt(6), BigInt(9)]);
+        expect(await readFile(join(root, file.storagePath))).toHaveLength(6);
+    });
+
+    it("never schedules a retry on the replacement owner's file after an I/O failure", async () => {
+        const [id, other] = [await createUser(), await createUser()];
+        const file = await addAdmitted(id);
+        vi.spyOn(storage, "removeStoredFilePaths").mockImplementationOnce(async () => {
+            await prisma.userFile.update({ where: { id: file.id }, data: { userId: other } });
+            throw new Error("EIO");
+        });
+        expect(await run(id)).toEqual(unresolved);
+        loggedReason(file.id, "TRANSIENT");
+        expect(await fileRow(file.id)).toMatchObject({
+            userId: other, deletionLastError: "V1:ADMITTED", deletionAttempts: 0, deletionNextAttemptAt: null,
+        });
+    });
+
+    // The batch cutoff is 00:00:01.000000. Later than that means scheduled after selection.
+    it.each([
+        ["a later retry", "V1:RETRY", "2026-01-01 01:00:00.000000", nothingHandled],
+        ["a later retention check", "V1:RETENTION", "2026-01-01 01:00:00.000000", nothingHandled],
+        ["a retry half a millisecond later", "V1:RETRY", "2026-01-01 00:00:01.000500", nothingHandled],
+        ["an admission with an unexpected schedule", "V1:ADMITTED", "2026-01-01 01:00:00.000000", unresolved],
+    ])("classifies %s without touching it", async (_name, marker, next, expected) => {
+        const id = await createUser();
+        const file = await addAdmitted(id);
+        beforeLoad(() => prisma.$executeRaw`UPDATE UserFile SET deletion_last_error = ${marker},
+            deletion_next_attempt_at = ${next}, deletion_attempts = 1 WHERE id = ${file.id}`);
+        expect(await run(id)).toEqual(expected);
+        const [stored] = await prisma.$queryRaw<Record<string, unknown>[]>`
+            SELECT CAST(deletion_next_attempt_at AS CHAR) AS next, deletion_last_error AS marker,
+            deletion_attempts AS attempts FROM UserFile WHERE id = ${file.id}`;
+        expect(stored).toEqual({ next, marker, attempts: 1 });
+        await untouched(id, file, "deleting");
+    });
+
+    it.each([
+        ["equal to", "2026-01-01 00:00:01.000000"],
+        ["half a millisecond before", "2026-01-01 00:00:00.999500"],
+        ["long before", "2025-01-01 00:00:00.000000"],
+    ])("does not take a schedule %s the cutoff for a handoff", async (_name, next) => {
+        const id = await createUser();
+        const file = await addAdmitted(id);
+        beforeLoad(() => prisma.$executeRaw`UPDATE UserFile SET deletion_last_error = 'V1:RETRY',
+            deletion_next_attempt_at = ${next} WHERE id = ${file.id}`);
+        // An update that fails without explanation, so only the stored state can answer.
+        vi.spyOn(admission, "markFileDeleted").mockResolvedValueOnce(false);
+        expect(await run(id)).toEqual(unresolved);
+        loggedReason(file.id, "FINAL_STATE_CHANGED");
+        expect(await fileRow(file.id)).toMatchObject({
+            deletionStatus: "deleting", deletionLastError: "V1:RETRY", deletionAttempts: 0,
+        });
+        expect(await balance(id)).toBe(BigInt(6));
+    });
+
+    it("recognizes a retry that another worker set during a long batch, even once it is due", async () => {
+        const id = await createUser();
+        const file = await addAdmitted(id);
+        let time = now;
+        vi.spyOn(storage, "removeStoredFilePaths").mockImplementationOnce(async () => {
+            await prisma.userFile.update({ where: { id: file.id }, data: {
+                deletionLastError: "V1:RETRY", deletionAttempts: 1, deletionNextAttemptAt: new Date(now.getTime() + 60_000),
+            } });
+        });
+        vi.spyOn(admission, "markFileDeleted").mockImplementationOnce(async () => {
+            time = new Date(now.getTime() + 120_000);
+            return false;
+        });
+        expect(await reconcileDeletingFiles({ userId: id, clock: () => time })).toEqual(nothingHandled);
+        expect(await fileRow(file.id)).toMatchObject({ deletionLastError: "V1:RETRY", deletionAttempts: 1 });
+    });
+
+    it.each([
+        ["active", null, "FINAL_STATE_CHANGED"],
+        ["deleting", "REVIEW:FILE_SHARED_REFERENCE", "UNVERIFIED_ADMISSION"],
+    ])("preserves a file that became %s with marker %s", async (deletionStatus, deletionLastError, reason) => {
+        const id = await createUser();
+        const file = await addAdmitted(id);
+        beforeLoad(() => prisma.userFile.update({ where: { id: file.id }, data: { deletionStatus, deletionLastError } }));
+        expect(await run(id)).toEqual(unresolved);
+        loggedReason(file.id, reason);
+        await untouched(id, file, deletionStatus);
+        expect(await fileRow(file.id)).toMatchObject({ deletionLastError, deletionAttempts: 0 });
+    });
+
+    it("counts a failed state check as a failure", async () => {
+        const id = await createUser();
+        const file = await addAdmitted(id);
+        beforeLoad(() => prisma.userFile.update({ where: { id: file.id }, data: { deletionStatus: "deleted" } }));
+        // Transactions share this method, so only the state check may fail.
+        const query = prisma.$queryRaw;
+        const spy = vi.spyOn(prisma, "$queryRaw").mockImplementation(function (this: typeof prisma, ...args) {
+            if (isStateCheck(args)) throw new Error("private connection detail");
+            return Reflect.apply(query, this, args);
+        } as typeof query);
+        expect(await run(id)).toEqual(unresolved);
+        expect(spy.mock.calls.filter(isStateCheck)).toHaveLength(1);
+        loggedReason(file.id, "TRANSIENT");
+        expect((await fileRow(file.id)).deletionStatus).toBe("deleted");
+    });
+
+    it("checks the state only for uncertain files and keeps the rest of the batch going", async () => {
+        const id = await createUser();
+        const [lost, healthy] = [await addAdmitted(id), await addAdmitted(id)];
+        await prisma.userFile.update({ where: { id: lost.id }, data: { updated_at: new Date("2019-01-01Z") } });
+        beforeLoad(() => prisma.userFile.delete({ where: { id: lost.id } }));
+        await prisma.user.update({ where: { id }, data: { storageUsedBytes: 6 } });
+        const query = vi.spyOn(prisma, "$queryRaw");
+        expect(await run(id)).toEqual({ scanned: 2, completed: 1, failed: 1 });
+        expect(query.mock.calls.filter(isStateCheck)).toHaveLength(1);
+        expect((await fileRow(healthy.id)).deletionStatus).toBe("deleted");
+    });
+
+    it("shows the lost record in the purge summary and still purges other accounts", async () => {
+        const [id, other] = [await createUser(), await createUser()];
+        const file = await addAdmitted(id);
+        await due(id);
+        await due(other);
+        beforeLoad(() => prisma.userFile.delete({ where: { id: file.id } }));
+        const result = await purge();
+        // The remaining balance has no file to explain it, so the account stays.
+        expect(result).toMatchObject({
+            scanned: 2, purged: 1, blockedByQuota: 1, failed: 0, fileReconciliation: unresolved,
+        });
+        expect(outcomes(result)).toBe(result.scanned);
+        expect(await balance(id)).toBe(BigInt(6));
+        expect([await audits(id), await audits(other)]).toEqual([0, 1]);
     });
 });

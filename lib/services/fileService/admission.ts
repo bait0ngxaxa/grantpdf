@@ -129,6 +129,15 @@ export async function markUserFilesDeleting(userId: number, now: Date): Promise<
     });
 }
 
+// Dates drop microseconds, so only MySQL can order a schedule within the same millisecond.
+async function isScheduledAfter(tx: Prisma.TransactionClient, file: Candidate, now: Date): Promise<boolean> {
+    const next = file.deletionNextAttemptAt;
+    if (!next || next.getTime() !== now.getTime()) return next !== null && next > now;
+    const [row] = await tx.$queryRaw<{ later: bigint | number }[]>`
+        SELECT deletion_next_attempt_at > ${now} AS later FROM UserFile WHERE id = ${file.id}`;
+    return Boolean(row?.later);
+}
+
 // Runs under the quota owner's lock. Deferral is a guarded scheduling change,
 // never a failed attempt or an authorization to skip the next validation.
 async function lifecycleAllowsDeletion(
@@ -136,7 +145,7 @@ async function lifecycleAllowsDeletion(
 ): Promise<boolean | null> {
     const now = deletionTime(clock);
     if (!admitted(file.deletionLastError)) throw new DeletionBlocked("UNVERIFIED_ADMISSION");
-    if (file.deletionNextAttemptAt && file.deletionNextAttemptAt > now) return file.deletionLastError === RETENTION ? null : false;
+    if (await isScheduledAfter(tx, file, now)) return file.deletionLastError === RETENTION ? null : false;
     const account = await readAccountLifecycle(tx, file.userId, now);
     if (account?.status === User.ACTIVE && account.unscheduled) return true;
     if (account?.status !== User.DELETED || !account.ordered) {

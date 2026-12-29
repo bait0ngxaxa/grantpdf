@@ -153,6 +153,7 @@ describe("file deletion reconciliation", () => {
         expect(mockedMarkFileDeleted).not.toHaveBeenCalled();
         expect(mocks.scheduleFileDeletionRetry).toHaveBeenCalledWith(
             12,
+            8,
             expect.objectContaining({ code: "EACCES" }),
             new Date("2026-07-20T01:00:00.000Z"),
             new Date("2026-07-20T01:00:00.000Z"),
@@ -204,6 +205,7 @@ describe("file deletion reconciliation", () => {
         expect(mockedMarkFileDeleted).toHaveBeenCalledWith(14, 10, new Date("2026-07-20T01:00:00.000Z"));
         expect(mocks.scheduleFileDeletionRetry).toHaveBeenCalledWith(
             14,
+            10,
             expect.any(Error),
             new Date("2026-07-20T01:00:00.000Z"),
             new Date("2026-07-20T01:00:00.000Z"),

@@ -334,7 +334,7 @@ async function retained(partial: boolean) {
     expect(await markFileDeleting(f.id, userId)).toBeTruthy();
     if (partial) {
         await unlink(join(root, f.storagePath));
-        expect(await scheduleFileDeletionRetry(f.id, Error("IO"), now)).toBe(true);
+        expect(await scheduleFileDeletionRetry(f.id, userId, Error("IO"), now)).toBe(true);
     }
     await prisma.userFile.update({ where: { id: f.id }, data: { updated_at: now } });
     await prisma.user.update({ where: { id: userId }, data: {
@@ -399,7 +399,7 @@ it("a late retry cannot overwrite a completed deletion", async () => {
     await unlink(join(root, extra));
     const results = await contend(userId, [
         () => markFileDeleted(f.id, userId, due),
-        () => scheduleFileDeletionRetry(f.id, Error("IO"), due),
+        () => scheduleFileDeletionRetry(f.id, userId, Error("IO"), due),
     ]);
     expect(results.every(r => r.status === "fulfilled")).toBe(true);
     await reconcileDeletingFiles({ userId, now: new Date(due.getTime() + 3600000) });
@@ -492,7 +492,7 @@ it.each(["lock", "earlier candidate", "after unlink"])("recovers concurrent soft
     expect(await prisma.user.findUniqueOrThrow({ where: { id: userId } })).toMatchObject({
         status: "deleted", deletedAt: concurrentDelete, purgeAfter: deadline,
     });
-    expect(await scheduleFileDeletionRetry(id, Error("late"), selected)).toBe(false);
+    expect(await scheduleFileDeletionRetry(id, userId, Error("late"), selected)).toBe(false);
     const resume = (time: Date) => reconcileDeletingFiles({ userId, now: time });
     expect((await resume(new Date(deadline.getTime() - 1))).scanned).toBe(0);
     expect(await row()).toMatchObject({
