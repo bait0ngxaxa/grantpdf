@@ -31,6 +31,8 @@ export async function metadata(root, path, stat = lstat) {
                 return info.isFile()
                     ? {
                           size: info.size,
+                          mtimeNs: info.mtimeNs,
+                          ctimeNs: info.ctimeNs,
                           links: Number(info.nlink),
                           identity: String(info.dev) + "-" + String(info.ino),
                       }

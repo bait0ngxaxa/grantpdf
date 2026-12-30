@@ -4,6 +4,11 @@ import { spawnSync } from "node:child_process";
 import { link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import { open } from "node:fs/promises";
+import { parsePlan } from "../scripts/diagnostics/storage-repair-plan.mjs";
+import { checksum, collectPlanEvidence } from "../scripts/diagnostics/repairSources.mjs";
+import { buildPlan, planDigest, renderPlan } from "../scripts/diagnostics/repairPlan.mjs";
 import { connection } from "../scripts/diagnostics/reader.mjs";
 import { parseInventory } from "../scripts/diagnostics/storage-inventory.mjs";
 import { collectEvidence } from "../scripts/diagnostics/inventoryEvidence.mjs";
@@ -902,5 +907,211 @@ describe("report contract", () => {
         expect(interrupted.exitCode).toBe(2);
         expect(interrupted.summary.distinctReferencedPhysicalBytes).toBeNull();
         expect(interrupted.policyComparison.policyA.totalProposedUsageBytes).toBeNull();
+    });
+});
+
+describe("A2 read-only planner", () => {
+    const path = "documents/private";
+    const primary = (id, bytes = 0, name = path) => ({ id, userId: 6, projectId: 15, path: name, bytes });
+    const fixture = () => ({
+        users: [{ id: 6, recorded: 0 }, { id: 9, recorded: 0 }],
+        files: [primary(15)], owners: { 15: 9, 16: 9 }, attachments: [],
+    });
+    const options = { root: "", output: "manifest", batchSize: 100, concurrency: 2 };
+    async function scan(data, overrides = {}, change, capacity) {
+        const db = database(data);
+        let passes = 0;
+        const read = async (query) => {
+            if (query.sql.includes("FROM UserFile t") && !query.sql.includes("WHERE t.id>") && ++passes === 2)
+                await change?.(db.tables);
+            return db.read(query);
+        };
+        const evidence = await collectPlanEvidence(read, { ...options, root, ...overrides },
+            new AbortController().signal, capacity);
+        expect(db.statements.every((q) => /^SELECT /.test(q) && !/FOR UPDATE/.test(q))).toBe(true);
+        return evidence;
+    }
+    const plan = (evidence, scope = {}) => JSON.parse(renderPlan(buildPlan(evidence, { ...options, ...scope })));
+    beforeEach(() => store({ [path]: 20681 }));
+
+    it("requires explicit A2 and diagnostics credentials, rejects ambiguous or unsafe arguments", () => {
+        for (const flag of ["--apply", "--execute", "--repair", "--force", "--sample-limit=1", "--policy=A2",
+            "--concurrency=9", "--output=file", "--format=text", "--foo"])
+            expect(() => parsePlan(["--policy=A2", flag])).toThrow();
+        expect(() => parsePlan([])).toThrow();
+        expect(() => parsePlan(["--policy=A2", "--user-id=1", "--user-id=2"])).toThrow();
+        const child = spawnSync(process.execPath, ["scripts/diagnostics/storage-repair-plan.mjs", "--policy=A2"],
+            { encoding: "utf8", env: { ...process.env, DIAGNOSTICS_DATABASE_URL: "", DATABASE_URL: "mysql://secret" } });
+        expect(child.status).toBe(2);
+        expect(child.stdout).toBe("");
+        expect(child.stderr).toContain("DIAGNOSTICS_DATABASE_URL");
+        expect(child.stderr).not.toContain("secret");
+    });
+
+    it("preserves two different sources and their common separate parent, recalculates the entire account", async () => {
+        const data = fixture();
+        data.users[0].recorded = 30810;
+        data.files.push(primary(16, 0, "attachments/b"), primary(17, 0, "documents/c"), primary(18, 30810, "reports/d"));
+        data.attachments.push({ id: 1, parent: 17, path, bytes: 20681 },
+            { id: 2, parent: 17, path: "attachments/b", bytes: 169609 });
+        await store({ "attachments/b": 169609, "documents/c": 158285, "reports/d": 30810, "reports/orphan": 7 });
+        const evidence = await scan(data);
+        const report = plan(evidence);
+        expect(report).toMatchObject({ orphanCandidates: 1, status: "REVIEWABLE_A2_PROPOSAL", exitCode: 1,
+            businessApprovalRequired: true, automaticRepairAllowed: false, mutationsPerformed: false });
+        const [a] = report.accounts;
+        expect(a.quota).toMatchObject({ recordedBytes: "30810", logicalBytes: "221100", additionalCopyBytes: "190290",
+            proposedRecordedBytes: "569675", deltaBytes: "538865" });
+        expect(a.references).toHaveLength(6);
+        for (const r of a.references.slice(0, 3)) {
+            expect(r.action).toBe("CORRECT_PRIMARY_METADATA");
+            expect(r.after.pathSha256).toBe(r.before.pathSha256);
+        }
+        expect(a.references[2].after.metadataBytes).toBe("158285");
+        expect(a.references[3].action).toBe("NO_CHANGE");
+        for (const r of a.references.slice(4)) {
+            expect(r.action).toBe("COPY_ATTACHMENT_TO_INDEPENDENT_PATH");
+            expect(r.after).toMatchObject({ parentFileId: 17, sourcePrimaryId: r.id + 14, projectId: 15, userId: 6 });
+            expect(r.source.contentSha256).toBe(createHash("sha256").update(Buffer.alloc(Number(r.before.metadataBytes))).digest("hex"));
+        }
+        data.users.reverse();
+        data.files.reverse();
+        data.attachments.reverse();
+        const repeat = await scan(data, { batchSize: 1, concurrency: 1 });
+        repeat.records.reverse();
+        expect(plan(repeat).planDigest).toBe(report.planDigest);
+        expect(planDigest({ ...report, generatedAt: "later" })).toBe(report.planDigest);
+        for (const field of [a.quota, a.references[0].source, a.references[0].before, a.references[0]]) {
+            const prop = field === a.quota ? "recordedBytes" : field === a.references[0].source ? "contentSha256" :
+                field === a.references[0].before ? "userId" : "action";
+            const original = field[prop];
+            field[prop] = "changed";
+            expect(planDigest(report)).not.toBe(report.planDigest);
+            field[prop] = original;
+        }
+        const summary = renderPlan(buildPlan(evidence));
+        expect(summary).not.toMatch(/private|userId|pathSha256|contentSha256|orphan"|parentFileId/);
+        expect(JSON.parse(summary).planDigest).toBe(report.planDigest);
+        expect(plan(evidence, { userId: 55 }).exitCode).toBe(2);
+        expect(await readFile(join(root, "reports/orphan"))).toEqual(Buffer.alloc(7));
+        expect(await readdir(join(root, "reports"))).toHaveLength(2);
+
+        // Scale the calculation fixture without allocating hundreds of MB of test storage.
+        const template = evidence.records.find((r) => r.id === 15);
+        for (let i = 0; i < 75; i++) evidence.records.push({
+            ...template, id: 100 + i, path: "documents/synthetic-" + i, identity: "1-" + (100 + i),
+            size: i === 0 ? 327945072n - 569675n - 74n : 1n,
+        });
+        const full = plan(evidence).accounts[0];
+        expect(full.references).toHaveLength(81);
+        expect(full.references.filter((r) => r.action === "CORRECT_PRIMARY_METADATA")).toHaveLength(78);
+        expect(full.quota).toMatchObject({ proposedRecordedBytes: "327945072", proposedRemainingBytes: "745796752" });
+    });
+
+    it("handles exact limits, nulls, very large numbers, missing relationships and lifecycle blockers", async () => {
+        const evidence = await scan(fixture());
+        const [r] = evidence.records;
+        const user = evidence.users.get(6);
+        expect(plan(evidence).accounts[0].quota.proposedRecordedBytes).toBe("20681");
+        r.bytes = user.recorded = r.size;
+        expect(plan(evidence).exitCode).toBe(0);
+        r.bytes = user.recorded = r.size = LIMIT;
+        expect(plan(evidence).accounts[0].quota.proposedRemainingBytes).toBe("0");
+        r.bytes = user.recorded = r.size = 9007199254740993n;
+        expect(plan(evidence).accounts[0]).toMatchObject({ status: "BLOCKED", quota: { proposedRecordedBytes: "9007199254740993" } });
+        user.recorded = null;
+        expect(plan(evidence).accounts[0].quota).toMatchObject({ recordedBytes: null, deltaBytes: null });
+        r.bytes = r.size = 1n;
+        user.recorded = 5n;
+        expect(plan(evidence).blockingReasons).toContain("UNEXPLAINED_BALANCE");
+        user.recorded = 1n;
+        r.size = 2n;
+        expect(plan(evidence).accounts[0].references[0].after).toBeNull();
+        r.size = r.bytes = user.recorded = 0n;
+        expect(plan(evidence).blockingReasons).toContain("EMPTY_SOURCE");
+        r.state = "deleting";
+        expect(plan(evidence).blockingReasons).toContain("PENDING_DELETION");
+        r.state = "deleted";
+        expect(plan(evidence).accounts[0].quota.proposedRecordedBytes).toBe("0");
+        const data = fixture();
+        data.files[0].userId = 404;
+        data.attachments.push({ id: 3, path, parent: 404, bytes: 20681 });
+        expect(plan(await scan(data)).unattributed).toHaveLength(2);
+    });
+
+    it.each([{ userId: 9 }, { projectId: 16 }, {}])("blocks unsupported sharing even when filtered %j", async (extra) => {
+        const data = fixture();
+        data.files.push({ ...primary(16), ...extra });
+        const report = plan(await scan(data), { userId: 6 });
+        expect(report.blockingReasons).toContain("UNSUPPORTED_SHARING");
+        expect(report.groups[0].members).toHaveLength(2);
+    });
+
+    it.each([
+        (d) => d.files.push(primary(16)),
+        (d) => d.files.pop(),
+        (d) => d.files[0].userId = 9,
+        (d) => d.files[0].projectId = 16,
+        (d) => d.files[0].bytes = 2,
+        (d) => d.files[0].state = "deleting",
+        (d) => d.files.push(primary(20, 1, "../unsafe")),
+        (d) => d.attachments[0].parent = 20,
+        (d) => d.users[0].status = "deleted",
+        (d) => d.users[0].recorded++,
+        () => { throw Error("failed page"); },
+    ])("suppresses the whole manifest on concurrent change or failed page %#", async (change) => {
+        const data = fixture();
+        data.attachments.push({ id: 1, path, parent: 15, bytes: 20681 });
+        const report = plan(await scan(data, {}, change));
+        expect(report).toMatchObject({ exitCode: 2, status: "INCOMPLETE", planDigest: null });
+        expect(report.accounts).toBeUndefined();
+    });
+
+    it("fails closed on unsafe, unavailable, incomplete or over-capacity evidence", async () => {
+        expect(plan(await scan(fixture(), {}, undefined, 1)).exitCode).toBe(2);
+        for (const name of ["../bad", "documents/denied", "documents/missing"]) {
+            const data = fixture();
+            data.files[0].path = name;
+            expect(plan(await scan(data)).exitCode).toBe(2);
+        }
+        await link(join(root, path), join(root, "reports/linked"));
+        expect(plan(await scan(fixture())).exitCode).toBe(2);
+        await rm(join(root, "reports"), { recursive: true });
+        expect(plan(await scan(fixture())).exitCode).toBe(2);
+    });
+
+    it("rejects symlink parents and leaves", async () => {
+        await symlink(join(root, "documents"), join(root, "attachments/sub"), "junction");
+        const data = fixture();
+        data.files[0].path = "attachments/sub/private";
+        expect(plan(await scan(data)).exitCode).toBe(2);
+        if (process.platform === "win32") return;
+        await symlink(join(root, path), join(root, "documents/alias"));
+        data.files[0].path = "documents/alias";
+        expect(plan(await scan(data)).exitCode).toBe(2);
+    });
+
+    it.each(["replace", "modify", "abort", "short", "error"])("rejects %s during a read and closes the handle", async (mode) => {
+        const controller = new AbortController();
+        const file = join(root, path);
+        await store({ [path]: 160000 });
+        const [record] = (await scan(fixture())).records;
+        let handle;
+        const injected = async (...args) => {
+            handle = await open(...args);
+            const original = handle.read.bind(handle);
+            vi.spyOn(handle, "read").mockImplementationOnce(async (...params) => {
+                const result = await original(...params);
+                if (mode === "replace") await rename(file, file + ".old");
+                if (mode === "modify" || mode === "replace") await writeFile(file, Buffer.alloc(160000, 2));
+                if (mode === "abort") controller.abort();
+                if (mode === "short") return { bytesRead: 0 };
+                if (mode === "error") throw Error();
+                return result;
+            });
+            return handle;
+        };
+        await expect(checksum(root, record, controller.signal, injected)).rejects.toThrow();
+        expect(handle.fd).toBe(-1);
     });
 });

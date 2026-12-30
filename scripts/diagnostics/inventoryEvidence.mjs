@@ -53,6 +53,8 @@ function toRecord(row, found) {
         error: found.error ?? null,
         size: found.error ? null : found.size,
         links: found.links ?? null,
+        mtimeNs: found.mtimeNs,
+        ctimeNs: found.ctimeNs,
         identity: found.identity ?? null,
         fingerprint: fingerprint(row),
         changed: false,
@@ -69,8 +71,9 @@ function toRecord(row, found) {
  * @param {{ root: string, batchSize: number, concurrency: number }} options
  * @param {AbortSignal} signal
  * @param {number} [capacity] Internal test override. The CLI never accepts one.
+ * @param {(records: Iterable<object>) => Promise<void>} [verifySources]
  */
-export async function collectEvidence(read, options, signal, capacity = CAPACITY) {
+export async function collectEvidence(read, options, signal, capacity = CAPACITY, verifySources) {
     const checks = createChecks({ mode: "deep", sampleLimit: 0 });
     const users = new Map();
     const records = new Map();
@@ -110,7 +113,10 @@ export async function collectEvidence(read, options, signal, capacity = CAPACITY
         signal,
         capacity,
         {
-            record: (row, found) => bounded(records, recordKey(row), toRecord(row, found)),
+            record: (row, found) => {
+                if (verifySources && !/^-?\d+$/.test(String(row.bytes))) throw Error();
+                bounded(records, recordKey(row), toRecord(row, found));
+            },
             unreferenced: (folder, file) => bounded(unreferenced, file.key, { ...file, folder }),
             directory: (folder, verification, traversed) => {
                 directories[folder] = { verification, traversed };
@@ -178,7 +184,8 @@ export async function collectEvidence(read, options, signal, capacity = CAPACITY
             if (now.error && now.error !== "missing") accessFailed = true;
             const physical = moved || (record.path !== null && record.error !== "directoryUnavailable" &&
                 ((now.error ?? null) !== record.error || (!now.error &&
-                    (now.size !== record.size || now.links !== record.links || now.identity !== record.identity))));
+                    (now.size !== record.size || now.links !== record.links || now.identity !== record.identity ||
+                        (verifySources && (now.mtimeNs !== record.mtimeNs || now.ctimeNs !== record.ctimeNs))))));
             record.changed = Boolean(record.current) || physical;
             if (record.changed) touch(record.path, physical);
         };
@@ -204,6 +211,7 @@ export async function collectEvidence(read, options, signal, capacity = CAPACITY
     }
     // Skipped after a failed read: everything is already inconclusive then.
     const settled = accountsRead && primariesRead && attachmentsRead && storageRead;
+    if (settled && verifySources) await phase("checksum", () => verifySources(records.values()));
     const revalidated =
         settled &&
         (await phase("revalidation", async () => {
