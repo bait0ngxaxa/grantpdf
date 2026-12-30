@@ -270,13 +270,15 @@ echo "Report: $REPORT"
 | เหตุ | สิ่งที่ต้องตรวจ |
 |---|---|
 | `directory.*`, `traversal.*` | mount สิทธิ์อ่าน symlink หรือไฟล์ที่อ่านไม่ได้ในโฟลเดอร์นั้น |
-| `unresolvedReferences` | มี path ผิดรูปแบบในฐานข้อมูล จึงยืนยันไม่ได้ว่าไฟล์ใดไม่ถูกใช้ร่วม |
+| `unresolvedReferences` | พบ path ผิดรูปแบบในรอบแรกหรือรอบตรวจซ้ำ จึงยืนยันการใช้ไฟล์ร่วมไม่ได้ งดแสดง orphan candidates ทุกโฟลเดอร์และคืน exit 2 |
 | `accounts`, `primaryReferences`, `attachmentReferences`, `revalidation` | การอ่านฐานข้อมูลล้มเหลวหรือเกิน 15 วินาทีต่อคำสั่ง ลองลด batch |
 | `capacity` | เกิน 250,000 รายการ ต้องปรับเครื่องมือก่อน |
 | `interrupted`, `disconnectFailed` | รันใหม่ |
 | `filterMatchedNothing` | ไม่พบ ID ที่ระบุ |
 
 เมื่ออ่านรายการอ้างอิงไม่ครบ ทุกบัญชีจะเป็น UNRESOLVED แม้ตรวจไปแล้วบางส่วน
+
+หากรายการเพิ่งตรงตัวกรองในรอบตรวจซ้ำ แต่ไม่พบบัญชีผู้อัปโหลด ยอด `summary.recordedBytes` จะเป็น `null` ส่วน `knownRecordedBytes` รวมเฉพาะยอดที่ยืนยันได้ จึงอาจเป็น `"0"` แม้ไม่มีบัญชีให้ประเมิน หากพบบัญชีและยืนยันยอดศูนย์ได้ `recordedBytes` จะแสดง `"0"` ตามจริง
 
 ## ข้อจำกัดระหว่างระบบทำงาน
 

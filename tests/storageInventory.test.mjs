@@ -751,6 +751,55 @@ describe("live production", () => {
         expect(report).toMatchObject({ exitCode: 2, coverage: { capacityExceeded: true }, summary: { distinctReferencedPhysicalBytes: null } });
         incompleteTotals(report, "0");
     });
+    it.each(["created", "moved", "attachment"])("withdraws orphan evidence for an invalid second-pass path (%s)", async (mode) => {
+        const data = await base();
+        await store({ "documents/sub/file": 3, "documents/extra": 11 });
+        data.files.push(file(3, "documents/sub/file", 3));
+        vi.spyOn(Date, "now").mockReturnValue(Date.now() + 2 * 86400000);
+        const path = "documents/sub/../extra";
+        const { report } = await inspect(data, {
+            flags: ["--batch-size=1"],
+            wrap: during(({ files, attachments }) => {
+                if (mode === "created") files.push(file(4, path, 11));
+                if (mode === "moved") files[0].path = path;
+                if (mode === "attachment") attachments.push({ id: 1, parent: 1, path, bytes: 11 });
+            }),
+        });
+        expect(report).toMatchObject({
+            exitCode: 2,
+            coverage: { status: "INCOMPLETE", referencesComplete: false, incompleteReasons: ["unresolvedReferences"] },
+            orphanInvestigation: {
+                status: "INCOMPLETE", candidateCount: null, candidateBytes: null, recentUnreferencedCount: null,
+                directories: { documents: { status: "NOT_VERIFIED", candidates: null, candidateBytes: null } },
+            },
+            orphanCandidates: [],
+        });
+        expect(JSON.stringify(report)).not.toContain(path);
+        incompleteTotals(report, "0");
+    });
+    it.each(["transfer", "created"])("keeps missing incoming balances unknown (%s)", async (mode) => {
+        const change = ({ files }) => {
+            if (mode === "transfer") files[0].userId = 99;
+            else files.push(file(3, "documents/c", 1, { userId: 99 }));
+        };
+        const { report } = await inspect(await base(), { flags: ["--user-id=99"], wrap: during(change) });
+        expect(report).toMatchObject({
+            exitCode: 1, accountAssessments: [],
+            summary: { accountsInspected: 0, recordedBytes: null, knownRecordedBytes: "0" },
+        });
+        incompleteTotals(report, "0");
+        const project = await inspect(await base(), { flags: ["--project-id=1"], wrap: during(change) });
+        expect(project.report.summary).toMatchObject({ recordedBytes: null, knownRecordedBytes: "5" });
+        expect(project.account(2).recordedBytes).toBe("3");
+    });
+    it("preserves a verified zero balance for an incoming uploader", async () => {
+        const data = await base();
+        data.users.push(user(0, 99));
+        const { report } = await inspect(data, {
+            flags: ["--user-id=99"], wrap: during(({ files }) => { files[0].userId = 99; }),
+        });
+        expect(report.summary).toMatchObject({ accountsInspected: 1, recordedBytes: "0", knownRecordedBytes: "0" });
+    });
     it("drops an orphan candidate that gained a reference", async () => {
         const data = await base();
         await store({ "documents/extra": 4 });

@@ -151,12 +151,14 @@ export async function collectEvidence(read, options, signal, capacity = CAPACITY
         user.membershipChanged ||= membershipChanged;
     }
     let referencesSeen = 0;
+    let invalidReference = false;
     let accessFailed = false;
     async function compare(projection, prefix) {
         const revisit = (row, now) => {
             const key = recordKey(row);
             const record = records.get(key);
-            const path = normalize(row.path).path ?? null;
+            const { path = null, error } = normalize(row.path);
+            if (error) invalidReference = true;
             const current = { userId: row.userId, projectId: row.projectId };
             if (!record) {
                 late.records.push(current);
@@ -234,7 +236,8 @@ export async function collectEvidence(read, options, signal, capacity = CAPACITY
     const tracking = checks.D08.metrics;
     capacityExceeded ||= tracking.capacityExceeded;
     if (capacityExceeded) incomplete.push("capacity");
-    if (accountsRead && storageRead && !tracking.referenceCoverageComplete && !capacityExceeded)
+    const referencesComplete = tracking.referenceCoverageComplete && !invalidReference && !capacityExceeded;
+    if (accountsRead && storageRead && !referencesComplete && !capacityExceeded)
         incomplete.push("unresolvedReferences");
     for (const [folder, { verification, traversed }] of Object.entries(directories)) {
         if (verification === "UNVERIFIED") incomplete.push("directory." + folder);
@@ -248,8 +251,8 @@ export async function collectEvidence(read, options, signal, capacity = CAPACITY
         account: disk.account,
         coverage: {
             accountsComplete: accountsRead,
-            referencesComplete: tracking.referenceCoverageComplete && !capacityExceeded,
-            physicalComplete: checks.D09.metrics.physicalBytesComplete === true && !accessFailed,
+            referencesComplete,
+            physicalComplete: referencesComplete && checks.D09.metrics.physicalBytesComplete === true && !accessFailed,
             revalidationComplete: revalidated,
             capacity,
             capacityExceeded,

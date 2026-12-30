@@ -193,18 +193,25 @@ export function buildInventoryReport({ evidence, inventory, options, startedAt, 
 
     const records = inventory.records.filter(inScope);
     const uploaders = new Set(records.map((record) => record.userId));
+    let unattributed = records.some((record) =>
+        (record.changed || record.state !== FILE_DELETION_STATUS.DELETED) &&
+        (!record.parentExists || !record.ownerExists || !evidence.users.has(record.userId)));
     // Keep first-pass samples intact. Current matches select accounts, never synthetic records.
+    function includeCurrentUploader(id) {
+        uploaders.add(id);
+        if (!evidence.users.has(id)) unattributed = true;
+    }
     let incoming = 0;
     for (const row of evidence.late.records) {
         if (!inScope(row)) continue;
-        uploaders.add(row.userId);
+        includeCurrentUploader(row.userId);
         incoming++;
     }
     const changedMembership = new Set();
     for (const record of inventory.records) {
         if (!record.current) continue;
         if (inScope(record.current)) {
-            uploaders.add(record.current.userId);
+            includeCurrentUploader(record.current.userId);
             if (!inScope(record)) {
                 changedMembership.add(record.path);
                 incoming++;
@@ -246,9 +253,6 @@ export function buildInventoryReport({ evidence, inventory, options, startedAt, 
     const complete = !incompleteReasons.length && coverage.physicalComplete && coverage.definitive;
 
     const accountTotal = (key) => total(accounts, (account) => account[key] ?? 0n);
-    const unattributed = count(records, (record) =>
-        (record.changed || record.state !== FILE_DELETION_STATUS.DELETED) &&
-        (!record.parentExists || !record.ownerExists || !evidence.users.has(record.userId)));
     const accounted = complete && !unattributed && !unsettled;
     const logicalKnown = accounted && accounts.every((account) => account.logicalBytes !== null);
     const physicalKnown = complete && !incoming && stablePaths.length === records.length;
