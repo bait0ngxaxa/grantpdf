@@ -50,7 +50,7 @@ npm run --silent diagnostics:storage-repair-plan -- --policy=A2 --user-id=42 --o
 | Exit | การตัดสินใจ |
 | --- | --- |
 | 0 | ตรวจครบ NO_CHANGE และไม่มีสิ่งต้องทบทวน |
-| 1 | ตรวจครบ มีข้อเสนอ REVIEWABLE_A2_PROPOSAL หรือ BLOCKED หรือมีไฟล์ที่ไม่พบการอ้างถึง |
+| 1 | ตรวจครบ มีข้อเสนอ REVIEWABLE_A2_PROPOSAL หรือ BLOCKED หรือพบรายการที่ผูกบัญชีไม่ได้หรือไฟล์เข้าเกณฑ์ตรวจสอบทั่วระบบ แม้บัญชีที่เลือกเป็น NO_CHANGE |
 | 2 | พารามิเตอร์ สิทธิ์ การอ่าน หรือหลักฐานไม่พร้อม อาจไม่มี JSON หรือเป็น INCOMPLETE ไม่มีแผนใช้งาน ให้ทิ้งผลที่ขาดตอน |
 
 ตัวอย่างบางฟิลด์จากข้อมูลจำลอง
@@ -59,14 +59,30 @@ npm run --silent diagnostics:storage-repair-plan -- --policy=A2 --user-id=42 --o
 {"schemaVersion":1,"complete":true,"status":"REVIEWABLE_A2_PROPOSAL","businessApprovalRequired":true,"automaticRepairAllowed":false,"exitCode":1}
 ```
 
-ตรวจ `coverage` ทั้งระบบและ `blockingReasons` ก่อนดู `accounts` สถานะ BLOCKED ของรายงานอาจมีบัญชีอื่นที่ตรวจทานได้ บัญชีที่ติดเหตุจะไม่มี after หรือข้อเสนอแก้บางรายการ
+ตัวอย่างเมื่อข้อมูลเจ้าของโครงการขัดกัน แม้เลือกดูเพียงบัญชีเดียว
+
+```json
+{"complete":false,"status":"INCOMPLETE","blockingReasons":["INCONSISTENT_PROJECT_OWNER"],"orphanCandidates":null,"recentUnreferencedCount":null,"planDigest":null,"exitCode":2}
+```
+
+## ขอบเขตการตรวจและการแสดงผล
+
+ตรวจ `coverage` ทั้งระบบก่อนเสมอ เครื่องมือตรวจเจ้าของของทุกโครงการข้ามหน้า ข้ามผู้ส่ง และระหว่างไฟล์แนบกับไฟล์หลักก่อนกรองบัญชี หากโครงการเดียวกันมีเจ้าของต่างกัน หรือบางแถวพบเจ้าของและบางแถวไม่พบ จะคืน INCONSISTENT_PROJECT_OWNER และระงับแผนทั้งรอบ หากไม่พบโครงการนั้นทุกแถวจะบล็อกบัญชีที่เกี่ยวข้องด้วย MISSING_PROJECT ไฟล์ที่ไม่มี projectId ตั้งแต่ต้นไม่เข้ากฎนี้ เจ้าของโครงการต่างจากผู้อัปโหลดได้
+
+เมื่อหลักฐานครบ `status`, `blockingReasons`, `selectedAccounts`, `selectedReferences`, `blockedAccounts`, `proposals` และ `totals` ใช้ขอบเขตที่เลือก ส่วน `globalAccounts` และ `globalReferences` นับทั้งระบบ
+ดู `globalUnattributedCount` และ `globalUnattributedReasons` สำหรับจำนวนและรหัสเหตุทั่วระบบ เช่น MISSING_OWNER หรือ MISSING_PARENT รายการที่ไม่เกี่ยวข้องไม่บล็อกข้อเสนอเฉพาะบัญชี แต่ยังทำให้ได้ exit 1
+manifest เต็มรวมรายละเอียดใน `unattributed` และนับใน selectedReferences เมื่อกรองบัญชีจะให้รายการนี้ว่าง หากมี path ร่วม จะยังแสดงชนิดและรหัสสมาชิกภายนอกใน groups เพื่ออธิบายเหตุที่บล็อกบัญชี ห้ามตีความว่าไฟล์ร่วมสามารถแยกได้เมื่อไม่เห็นบัญชีอื่น
+หาก path ไม่ถูกต้องหรือการตรวจซ้ำล้มเหลวแม้อยู่นอกบัญชีที่เลือก จะคืน exit 2 ทั้งรอบ
+
+ตรวจ `blockingReasons` ก่อนดู `accounts` สถานะ BLOCKED ของรายงานอาจมีบัญชีอื่นที่ตรวจทานได้ บัญชีที่ติดเหตุจะไม่มี after หรือข้อเสนอแก้บางรายการ
 ตัวเลขจำลองยังแสดงได้ถ้าคำนวณได้ ค่า null คือไม่ทราบ แยกยอดส่วนที่ทราบใน knownAccountsSubtotal และ knownUsageSubtotalBytes ห้ามแทนด้วยศูนย์ ปริมาณไบต์เป็นสตริงฐานสิบ
 
 - recordedBytes คือยอดที่บันทึกในบัญชีผู้อัปโหลด logicalBytes รวม metadata ปัจจุบันทุก reference ที่ยังคิดโควตา รวมงานลบที่ยังไม่เสร็จ ยกเว้น deleted ส่วน distinctReferencedPhysicalBytes นับขนาดบนดิสก์ครั้งเดียวต่อ path
 - A2 คิดขนาดจริงต่อ reference ใหม่ทั้งบัญชี รวมรายการ NO_CHANGE ไม่ย้ายภาระไปเจ้าของโครงการ ตรวจ proposedRecordedBytes, deltaBytes เทียบยอดบันทึก, proposedRemainingBytes, proposedPercent และ overLimit กับ quotaLimitBytes
 - CORRECT_PRIMARY_METADATA เสนอเปลี่ยนศูนย์เป็นขนาดจริงที่มากกว่าศูนย์ การจองในอดีตยังพิสูจน์ไม่ได้ ตัวเลขที่ตรงเฉพาะรายการมีหลักฐานรองรับอาจอธิบายส่วนต่างของไฟล์แนบเก่าได้ ดู historicalReservationEvidence ประกอบ
 - ใน groups ตรวจ members และ originalPrimaryId ต้องเป็นไฟล์หลักหนึ่งรายการกับไฟล์แนบหนึ่งรายการที่ active ในบัญชีและโครงการเดียวกัน เทียบ pathSha256 และ contentSha256 ต้นฉบับคงอยู่ ตรวจ before และ after ของ COPY_ATTACHMENT_TO_INDEPENDENT_PATH ว่า parentFileId ไม่เปลี่ยน แม้ต่างจาก sourcePrimaryId ค่า copyId เป็นรหัสเสนอเท่านั้น ยังไม่จองชื่อปลายทาง จึงให้ pathSha256 หลังแยกเป็น null ตรวจ additionalCopyBytes เพิ่มครั้งเดียวต่อสำเนา
-- orphanCandidates เป็นจำนวนไฟล์นอกชุดอ้างอิง รวมไฟล์ใหม่ซึ่งอาจกำลังเผยแพร่ ไม่ทราบเจ้าของหรือเจตนาจึงไม่ใส่ในรายการซ่อมและไม่ลบ
+- ตัวเลขไฟล์ที่ไม่พบการอ้างอิงเป็นของทั้งระบบเสมอ แม้กรองบัญชี ใช้เกณฑ์จาก inventory รอบเดียวกัน `orphanCandidates` นับเฉพาะไฟล์ที่เปลี่ยนล่าสุดเกิน 24 ชั่วโมง ส่วน `recentUnreferencedCount` นับไฟล์ที่ใหม่กว่าหรือเท่ากับจุดตัด ซึ่งอาจอยู่ระหว่างเผยแพร่ การพบเฉพาะไฟล์ใหม่ยังคง exit 0 หากไม่มีเหตุอื่น
+- เมื่อผลเป็น INCOMPLETE ทั้งสองค่าจะเป็น null เช่น อ่านหน้าไม่ครบ สำรวจไดเรกทอรีไม่สำเร็จ เกินขีดจำกัด หรือพบการอ้างอิงใหม่ขณะตรวจซ้ำ เหตุทางธุรกิจที่ตรวจพบครบยังแสดงจำนวนได้ ทั้งสองประเภทไม่ได้พิสูจน์ว่าไม่มีการใช้งาน จึงไม่เสนอการซ่อมหรือลบ
 
 ## เหตุที่ต้องหยุด
 
@@ -81,7 +97,7 @@ npm run --silent diagnostics:storage-repair-plan -- --policy=A2 --user-id=42 --o
 
 ## เปรียบเทียบ manifest
 
-schemaVersion 1 ระบุ plannerVersion นโยบาย ขอบเขต requestedUserId หลักฐานแถว rowSha256 สถานะบัญชี ยอดและ references ก่อนและหลัง รวมรายการที่ไม่เปลี่ยน และ unattributed ที่ผูกบัญชีไม่ได้
+ยังใช้ schemaVersion 1 เพราะเป็นการแก้สัญญาก่อนเผยแพร่ครั้งแรก ให้สร้างผลใหม่เพื่อเปรียบเทียบ digest หลังการแก้ไข รุ่นนี้ระบุ plannerVersion นโยบาย ขอบเขต requestedUserId หลักฐานแถว rowSha256 สถานะบัญชี ยอดและ references ก่อนและหลัง รวมรายการที่ไม่เปลี่ยน และ unattributed ที่ผูกบัญชีไม่ได้
 pathSha256 ใช้ path ที่ normalize แล้ว ส่วน contentSha256 อ่านเนื้อหาจริงเฉพาะต้นทางที่เกี่ยวข้อง ตรวจ device/inode จำนวนลิงก์ ขนาด mtimeNs และ ctimeNs ของ handle และ path รอบการอ่าน นับไบต์แล้วอ่านฐานข้อมูลและ metadata ซ้ำ
 
 เทียบ planDigest ของขอบเขตเดียวกัน คำนวณ SHA-256 บน JSON UTF-8 แบบไม่เว้นช่องของ manifest เต็ม ตัด generatedAt และ planDigest ออก เรียงชื่อ key ทุกระดับตาม UTF-16 ของ JavaScript เรียงบัญชีตามเลข id ไฟล์หลักก่อนไฟล์แนบแล้วตามเลข id กลุ่มตาม pathSha256 และรหัสเหตุตามตัวอักษร คงลำดับ array ที่เผยแพร่ ไม่มี batch size, concurrency หรือรูปแบบแสดงผลใน digest

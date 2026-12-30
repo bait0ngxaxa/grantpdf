@@ -36,7 +36,7 @@ export async function checksum(root, expected, signal, openFile = open) {
             verify({ ...info, links: 1, identity: `${info.dev}-${info.ino}` });
         }
         await checkHandle();
-                const buffer = Buffer.alloc(65536);
+        const buffer = Buffer.alloc(65536);
         async function streamDigest() {
             const hash = createHash("sha256");
             let count = 0n;
@@ -54,7 +54,7 @@ export async function checksum(root, expected, signal, openFile = open) {
         const sha = await streamDigest();
         // Windows can defer timestamp updates while a handle remains open.
         if (process.platform === "win32" && sha !== await streamDigest()) throw Error();
-if (initial !== await rootIdentity(root)) throw Error();
+        if (initial !== await rootIdentity(root)) throw Error();
         await checkHandle();
         verify(await metadata(root, path));
         signal.throwIfAborted();

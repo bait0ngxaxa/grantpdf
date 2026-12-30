@@ -934,6 +934,111 @@ describe("A2 read-only planner", () => {
     const plan = (evidence, scope = {}) => JSON.parse(renderPlan(buildPlan(evidence, { ...options, ...scope })));
     beforeEach(() => store({ [path]: 20681 }));
 
+    function expectIncomplete(report) {
+        expect(report).toMatchObject({ status: "INCOMPLETE", complete: false, exitCode: 2, planDigest: null,
+            orphanCandidates: null, recentUnreferencedCount: null });
+        expect(report.accounts).toBeUndefined();
+        expect(report.groups).toBeUndefined();
+    }
+
+    it.each(["attachment", "primary", "outside", "missing"])("rejects conflicting project owners across pages (%s)", async (mode) => {
+        const data = fixture();
+        if (mode === "attachment") data.attachments.push({ id: 2, parent: 15, bytes: 20681, path });
+        else {
+            await store({ "reports/b": 5 });
+            data.files.push({ ...primary(16, 0, "reports/b"), userId: mode === "outside" ? 9 : 6 });
+        }
+        const evidence = await scan(data, { batchSize: 1 });
+        evidence.records[1].projectOwnerId = mode === "missing" ? null : 6;
+        const report = plan(evidence, { userId: 6 });
+        expect(report.blockingReasons).toContain("INCONSISTENT_PROJECT_OWNER");
+        expectIncomplete(report);
+        expect(renderPlan(buildPlan(evidence))).not.toContain("projectOwnerId");
+        if (mode === "primary") expectIncomplete(plan(evidence, { userId: 9 }));
+    });
+
+    it("allows distinct uploaders and no project, but blocks a consistently absent project", async () => {
+        const data = fixture();
+        await store({ "reports/b": 5, "documents/c": 3 });
+        data.files.push({ ...primary(16, 0, "reports/b"), userId: 9 },
+            { ...primary(17, 0, "documents/c"), projectId: null });
+        const report = plan(await scan(data, { batchSize: 1 }));
+        expect(report.accounts.map((a) => a.quota.proposedRecordedBytes)).toEqual(["20684", "5"]);
+        expect(report.proposals).toBe(2);
+        data.owners = {};
+        expect(plan(await scan(data))).toMatchObject({ complete: true, status: "BLOCKED",
+            blockingReasons: ["MISSING_PROJECT"], exitCode: 1 });
+    });
+
+    it.each(["MISSING_OWNER", "MISSING_PARENT"])("scopes unrelated %s but retains shared dependencies", async (reason) => {
+        const data = fixture();
+        const name = "reports/external";
+        await store({ [name]: 20681 });
+        const external = reason === "MISSING_OWNER"
+            ? { ...primary(777, 20681, name), userId: 999 }
+            : { id: 777, parent: 999, bytes: 20681, path: name };
+        (reason === "MISSING_OWNER" ? data.files : data.attachments).push(external);
+        const evidence = await scan(data);
+        const selected = plan(evidence, { userId: 6 });
+        expect(selected).toMatchObject({ status: "REVIEWABLE_A2_PROPOSAL", exitCode: 1, blockingReasons: [],
+            selectedAccounts: 1, selectedReferences: 1, proposals: 1, blockedAccounts: 0, globalReferences: 2,
+            globalUnattributedCount: 1, globalUnattributedReasons: [reason], unattributed: [], groups: [],
+            totals: { proposedRecordedBytes: { total: "20681" }, distinctReferencedPhysicalBytes: "20681" } });
+        expect(JSON.stringify(selected)).not.toMatch(/"(id|userId|parentFileId)":(777|999)/);
+        const full = plan(evidence);
+        expect(full.status).toBe("BLOCKED");
+        expect(full.unattributed.map((r) => r.id)).toEqual([777]);
+        expect(JSON.stringify(selected)).not.toContain(full.unattributed[0].before.pathSha256);
+        expect(plan(evidence, { userId: 9 })).toMatchObject({ status: "NO_CHANGE", exitCode: 1 });
+        expect(buildPlan(evidence, { userId: 6 }).planDigest).toBe(selected.planDigest);
+        expectIncomplete(plan(evidence, { userId: 404 }));
+        data.files.reverse();
+        const repeat = await scan(data, { batchSize: 1, concurrency: 1 });
+        repeat.records.reverse();
+        expect(plan(repeat, { userId: 6 }).planDigest).toBe(selected.planDigest);
+
+        external.path = path;
+        const shared = await scan(data);
+        const filtered = plan(shared, { userId: 6 });
+        expect(filtered.accounts[0]).toEqual(plan(shared).accounts[0]);
+        expect(filtered.accounts[0].status).toBe("BLOCKED");
+        expect(filtered.unattributed).toEqual([]);
+        expect(filtered.groups[0].members).toContainEqual({ kind: reason === "MISSING_OWNER" ? "PRIMARY" : "ATTACHMENT", id: 777 });
+    });
+
+    it("matches PR6 mature and recent counts globally, even with a business blocker", async () => {
+        const data = fixture();
+        data.files[0].bytes = data.users[0].recorded = 20681;
+        expect(plan(await scan(data))).toMatchObject({ orphanCandidates: 0, recentUnreferencedCount: 0, exitCode: 0 });
+        await store({ "reports/extra": 9 });
+        expect(plan(await scan(data))).toMatchObject({ orphanCandidates: 0, recentUnreferencedCount: 1, exitCode: 0 });
+        vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10 * 86400000);
+        expect(plan(await scan(data), { userId: 6 })).toMatchObject({ orphanCandidates: 1, recentUnreferencedCount: 0, exitCode: 1 });
+        data.users[1].recorded = 3;
+        await store({ "reports/new": 4 });
+        const evidence = await scan(data);
+        evidence.unreferenced[1].recent = true;
+        const inventory = buildInventoryReport({ evidence, inventory: assessInventory(evidence),
+            options: parseInventory([]), startedAt: "", problems: [] });
+        expect(inventory.orphanInvestigation).toMatchObject({ candidateCount: 1, recentUnreferencedCount: 1 });
+        expect(plan(evidence)).toMatchObject({ status: "BLOCKED", orphanCandidates: 1, recentUnreferencedCount: 1 });
+    });
+
+    it("withdraws global counts for uncertain membership, traversal, page and capacity failures", async () => {
+        await store({ "reports/extra": 9 });
+        const data = fixture();
+        const filtered = (e) => expectIncomplete(plan(e, { userId: 6 }));
+        filtered(await scan(data, {}, (d) => d.files.push({ ...primary(19, 9, "reports/extra"), userId: 9 })));
+        data.files[1].path = "../bad";
+        filtered(await scan(data));
+        data.files[1].path = "reports/extra";
+        filtered(await scan(data, {}, (d) => d.files[1].path = "../bad"));
+        filtered(await scan(fixture(), {}, () => { throw Error(); }));
+        filtered(await scan(fixture(), {}, undefined, 1));
+        await symlink(join(root, "documents"), join(root, "reports/interrupted"), "junction");
+        filtered(await scan(fixture()));
+    });
+
     it("requires explicit A2 and diagnostics credentials, rejects ambiguous or unsafe arguments", () => {
         for (const flag of ["--apply", "--execute", "--repair", "--force", "--sample-limit=1", "--policy=A2",
             "--concurrency=9", "--output=file", "--format=text", "--foo"])
@@ -957,7 +1062,7 @@ describe("A2 read-only planner", () => {
         await store({ "attachments/b": 169609, "documents/c": 158285, "reports/d": 30810, "reports/orphan": 7 });
         const evidence = await scan(data);
         const report = plan(evidence);
-        expect(report).toMatchObject({ orphanCandidates: 1, status: "REVIEWABLE_A2_PROPOSAL", exitCode: 1,
+        expect(report).toMatchObject({ orphanCandidates: 0, recentUnreferencedCount: 1, status: "REVIEWABLE_A2_PROPOSAL", exitCode: 1,
             businessApprovalRequired: true, automaticRepairAllowed: false, mutationsPerformed: false });
         const [a] = report.accounts;
         expect(a.quota).toMatchObject({ recordedBytes: "30810", logicalBytes: "221100", additionalCopyBytes: "190290",
@@ -1006,6 +1111,26 @@ describe("A2 read-only planner", () => {
         expect(full.references).toHaveLength(81);
         expect(full.references.filter((r) => r.action === "CORRECT_PRIMARY_METADATA")).toHaveLength(78);
         expect(full.quota).toMatchObject({ proposedRecordedBytes: "327945072", proposedRemainingBytes: "745796752" });
+
+        // Extend the same calculation to 63 accounts with 36 more legacy and 64 charged files.
+        for (let i = 0; i < 61; i++)
+            evidence.users.set(100 + i, { id: 100 + i, status: "active", recorded: 0n, changed: false });
+        for (let i = 0; i < 100; i++) {
+            const legacy = i < 36;
+            const userId = 100 + (legacy ? i % 16 : (i - 36) % 61);
+            const size = i === 0 ? 34146805n : i === 36 ? 148125092n : 1n;
+            const bytes = legacy ? 0n : size;
+            evidence.users.get(userId).recorded += bytes;
+            evidence.records.push({ ...template, id: 200 + i, userId, size, bytes,
+                path: "documents/system-" + i, identity: "2-" + i });
+        }
+        const system = plan(evidence);
+        expect(system).toMatchObject({ globalAccounts: 63, globalReferences: 181, proposals: 17, blockedAccounts: 0,
+            sharedGroups: 2, totals: { recordedBytes: { total: "148155965" }, proposedRecordedBytes: { total: "510217067" },
+                additionalCopyBytes: { total: "190290" }, deltaBytes: { total: "362061102" } } });
+        expect(system.accounts.filter((a) => a.status === "NO_CHANGE")).toHaveLength(46);
+        expect(system.accounts.flatMap((a) => a.references)
+            .filter((r) => r.action === "CORRECT_PRIMARY_METADATA")).toHaveLength(114);
     });
 
     it("handles exact limits, nulls, very large numbers, missing relationships and lifecycle blockers", async () => {

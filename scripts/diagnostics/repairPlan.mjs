@@ -143,12 +143,20 @@ export function buildPlan(evidence, { userId = null, output = "summary" } = {}) 
         readOnly: true, mutationsPerformed: false, automaticRepairAllowed: false, businessApprovalRequired: true,
         coverage: { ...coverage, incomplete: sorted(coverage.incomplete) },
         globalAccounts: accounts.length, globalReferences: records.length, quotaLimitBytes: limit,
-        orphanCandidates: evidence.unreferenced.length,
+        orphanCandidates: null, recentUnreferencedCount: null,
     };
     // A different spelling of one inode (e.g. case-insensitive storage) cannot be counted independently.
     const paths = new Map();
     const parents = new Map();
+    const projectOwners = new Map();
     for (const r of records) {
+        // Includes attachment/parent pairs and references outside the requested scope.
+        // A missing owner is itself an observation, distinct from an unseen project.
+        if (r.projectId !== null) {
+            if (projectOwners.has(r.projectId) && projectOwners.get(r.projectId) !== r.projectOwnerId)
+                failures.add("INCONSISTENT_PROJECT_OWNER");
+            else projectOwners.set(r.projectId, r.projectOwnerId);
+        }
         if (r.kind === "PRIMARY") parents.set(r.id, r);
         if (r.identity === null) continue;
         if (paths.has(r.identity) && paths.get(r.identity) !== r.path) failures.add("AMBIGUOUS_IDENTITY");
@@ -173,16 +181,23 @@ export function buildPlan(evidence, { userId = null, output = "summary" } = {}) 
     const byUser = Map.groupBy(scoped, (r) => r.userId);
     const plans = accounts.filter(selected).sort((a, b) => a.userId - b.userId)
         .map((a) => accountPlan(a, byUser.get(a.userId) ?? [], grouped));
-    const unattributed = records.filter((r) => !evidence.users.has(r.userId));
+    const globalUnattributed = records.filter((r) => !evidence.users.has(r.userId));
+    const unattributed = globalUnattributed.filter(selected);
     const reasons = sorted([...plans.flatMap((a) => a.blockingReasons), ...unattributed.map((r) => r.classification)]);
     const proposals = plans.filter((a) => a.status === review).length;
     const status = reasons.length ? "BLOCKED" : proposals ? review : "NO_CHANGE";
+    // Use the same observation-time classification as PR6, only after all global checks pass.
+    const recentUnreferencedCount = evidence.unreferenced.filter((file) => file.recent).length;
+    const orphanCandidates = evidence.unreferenced.length - recentUnreferencedCount;
     const summary = {
         ...header, complete: true, status, blockingReasons: reasons,
-        exitCode: status !== "NO_CHANGE" || header.orphanCandidates ? 1 : 0,
+        orphanCandidates, recentUnreferencedCount,
+        globalUnattributedCount: globalUnattributed.length,
+        globalUnattributedReasons: sorted(globalUnattributed.map((r) => r.classification)),
+        exitCode: status !== "NO_CHANGE" || orphanCandidates || globalUnattributed.length ? 1 : 0,
         selectedAccounts: plans.length, selectedReferences: scoped.length, proposals,
         blockedAccounts: plans.filter((a) => a.status === "BLOCKED").length,
-        sharedGroups: grouped.size, totals: totals(plans, scoped, userId === null ? unattributed.length : 0),
+        sharedGroups: grouped.size, totals: totals(plans, scoped, unattributed.length),
     };
     const plan = {
         ...summary, requestedUserId: userId, accounts: plans,
