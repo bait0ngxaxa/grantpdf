@@ -79,6 +79,10 @@ afterAll(async () => {
 it("exits 0 on a consistent database and refuses an account that can write", async () => {
     expect(inventory([], 0)).toMatchObject({ exitCode: 0, coverage: { status: "COMPLETE", globalAccounts: 0 } });
     const writer = run("storage-inventory.mjs", ["--storage-root=" + root], testDatabase(process.env));
+    const denied = run("storage-repair-plan.mjs", ["--policy=A2", "--storage-root=" + root], testDatabase(process.env));
+    expect(denied.status).toBe(2);
+    expect(denied.stdout).toBe("");
+    expect(denied.stderr).toContain("SELECT-only");
     expect(writer.status).toBe(2);
     expect(writer.stdout).toBe("");
     expect(writer.stderr).toContain("SELECT-only");
@@ -119,6 +123,16 @@ it("previews both policies on real rows and changes neither rows nor files", asy
             }),
         );
     const before = [await rows(), await files()];
+    const planned = run("storage-repair-plan.mjs", [
+        "--policy=A2", "--output=manifest", "--storage-root=" + root, "--user-id=" + legacy, "--batch-size=1",
+    ]);
+    expect(planned.status).toBe(1);
+    expect(planned.stdout + planned.stderr).not.toMatch(/private-fixture|mysql:|@example/);
+    expect(JSON.parse(planned.stdout)).toMatchObject({
+        status: "REVIEWABLE_A2_PROPOSAL", accounts: [{ quota: {
+            recordedBytes: "30810", logicalBytes: "221100", proposedRecordedBytes: "416390", additionalCopyBytes: "190290",
+        } }],
+    });
 
     const report = inventory(["--include-records", "--include-consistent", "--sample-limit=500"]);
     expect(report.coverage).toMatchObject({ status: "COMPLETE", changedRecords: 0, globalRecords: 11 });
