@@ -26,7 +26,7 @@ const fingerprint = (row) =>
         JSON.stringify(
             [
                 row.userId, row.owner, row.projectId, row.projectOwner, row.path, row.state, row.bytes,
-                row.marker, row.attempts, row.scheduled, row.attachments, row.parent, row.parentBytes,
+                row.marker, row.attempts, row.scheduled, row.attachments, row.parent, row.parentId, row.parentBytes,
             ].map(String),
         ),
     );
@@ -79,14 +79,17 @@ export async function collectEvidence(read, options, signal, capacity = CAPACITY
         folders.map((folder) => [folder, { verification: "UNVERIFIED", traversed: false }]),
     );
     const incomplete = [];
-    const late = { records: 0, accounts: 0 };
+    const late = { records: [], accounts: new Set() };
     let capacityExceeded = false;
 
-    const bounded = (map, key, value) => {
-        if (map.size >= capacity && !map.has(key)) {
+    const checkCapacity = (size) => {
+        if (size > capacity) {
             capacityExceeded = true;
             throw Error("capacity");
         }
+    };
+    const bounded = (map, key, value) => {
+        if (!map.has(key)) checkCapacity(map.size + 1);
         map.set(key, value);
     };
     async function phase(name, task) {
@@ -134,40 +137,68 @@ export async function collectEvidence(read, options, signal, capacity = CAPACITY
     });
     const storageRead = await phase("storage", () => disk.finish(primariesRead && attachmentsRead));
 
-    const touched = new Set();
+    // Quota dependencies and physical path membership can change independently.
+    const touched = new Map();
+    function touch(path, physical) {
+        if (!path) return;
+        bounded(touched, path, physical || touched.get(path) === true);
+        unreferenced.delete(digest(path));
+    }
+    function invalidate(id, membershipChanged) {
+        const user = users.get(id);
+        if (!user) return;
+        user.changed = true;
+        user.membershipChanged ||= membershipChanged;
+    }
+    let referencesSeen = 0;
+    let accessFailed = false;
     async function compare(projection, prefix) {
-        const seen = new Set();
-        const revisit = async (row) => {
+        const revisit = (row, now) => {
             const key = recordKey(row);
-            seen.add(key);
             const record = records.get(key);
+            const path = normalize(row.path).path ?? null;
+            const current = { userId: row.userId, projectId: row.projectId };
             if (!record) {
-                // Created meanwhile. The account and any reference to its path are unsettled.
-                late.records++;
-                const user = users.get(row.userId);
-                if (user) user.changed = true;
-                return normalize(row.path).path;
+                late.records.push(current);
+                invalidate(row.userId, true);
+                touch(path, true);
+                return;
             }
-            const now = record.path === null ? {} : await disk.current(record.path);
-            record.changed =
-                record.fingerprint !== fingerprint(row) ||
-                (record.path !== null &&
-                    record.error !== "directoryUnavailable" &&
-                    ((now.error ?? null) !== record.error ||
-                        (!now.error &&
-                            (now.size !== record.size ||
-                                now.links !== record.links ||
-                                now.identity !== record.identity))));
-            return record.changed ? normalize(row.path).path : undefined;
+            record.revisited = true;
+            const moved = path !== record.path;
+            if (record.fingerprint !== fingerprint(row) || (record.ownerExists && !users.has(record.userId))) {
+                record.current = current;
+                const membership = moved || row.userId !== record.userId || row.state !== record.state;
+                invalidate(row.userId, membership);
+                invalidate(record.userId, membership);
+                if (moved) touch(path, true);
+            }
+            if (now.error && now.error !== "missing") accessFailed = true;
+            const physical = moved || (record.path !== null && record.error !== "directoryUnavailable" &&
+                ((now.error ?? null) !== record.error || (!now.error &&
+                    (now.size !== record.size || now.links !== record.links || now.identity !== record.identity))));
+            record.changed = Boolean(record.current) || physical;
+            if (record.changed) touch(record.path, physical);
         };
-        for await (const rows of scan(projection))
+        for await (const rows of scan(projection)) {
+            referencesSeen += rows.length;
+            checkCapacity(referencesSeen);
             for (let i = 0; i < rows.length; i += options.concurrency) {
                 signal.throwIfAborted();
                 const chunk = rows.slice(i, i + options.concurrency);
-                for (const path of await Promise.all(chunk.map(revisit))) if (path) touched.add(path);
+                const observations = await Promise.all(chunk.map((row) => {
+                    const path = records.get(recordKey(row))?.path;
+                    return path ? disk.current(path) : {};
+                }));
+                chunk.forEach((row, index) => revisit(row, observations[index]));
             }
-        for (const [key, record] of records)
-            if (key.startsWith(prefix) && !seen.has(key)) record.changed = true;
+        }
+        for (const [key, record] of records) {
+            if (!key.startsWith(prefix) || record.revisited) continue;
+            record.changed = true;
+            invalidate(record.userId, true);
+            touch(record.path, true);
+        }
     }
     // Skipped after a failed read: everything is already inconclusive then.
     const settled = accountsRead && primariesRead && attachmentsRead && storageRead;
@@ -176,21 +207,29 @@ export async function collectEvidence(read, options, signal, capacity = CAPACITY
         (await phase("revalidation", async () => {
             await compare(primaries, "P");
             await compare(attachments, "A");
-            const seen = new Set();
+            let accountsSeen = 0;
             for await (const rows of scan(accounts))
                 for (const { id, status, recorded } of rows) {
-                    seen.add(id);
+                    checkCapacity(++accountsSeen);
                     const user = users.get(id);
-                    if (!user) late.accounts++;
-                    else if (user.status !== status || String(user.recorded) !== String(recorded))
-                        user.changed = true;
+                    if (!user) late.accounts.add(id);
+                    else {
+                        user.revisited = true;
+                        user.balanceChanged = String(user.recorded) !== String(recorded);
+                        user.changed ||= user.status !== status || user.balanceChanged;
+                    }
                 }
-            for (const user of users.values()) if (!seen.has(user.id)) user.changed = true;
+            for (const user of users.values()) if (!user.revisited) user.changed = user.balanceChanged = true;
         }));
+    if (accessFailed) incomplete.push("physicalRevalidation");
     // One changed reference unsettles every other reference to the same path.
-    for (const record of records.values()) if (record.changed && record.path) touched.add(record.path);
-    for (const record of records.values()) if (touched.has(record.path)) record.changed = true;
-    for (const path of touched) unreferenced.delete(digest(path));
+    for (const record of records.values()) {
+        record.changed ||= touched.has(record.path);
+        record.physicalUnknown = !revalidated || touched.get(record.path) === true ||
+            record.path === null || directories[record.path.split("/")[0]].verification === "UNVERIFIED" ||
+            (record.error !== null && record.error !== "missing") || record.links > 1;
+        if (record.changed) invalidate(record.userId, false);
+    }
 
     const tracking = checks.D08.metrics;
     capacityExceeded ||= tracking.capacityExceeded;
@@ -210,13 +249,12 @@ export async function collectEvidence(read, options, signal, capacity = CAPACITY
         coverage: {
             accountsComplete: accountsRead,
             referencesComplete: tracking.referenceCoverageComplete && !capacityExceeded,
-            physicalComplete: checks.D09.metrics.physicalBytesComplete === true,
+            physicalComplete: checks.D09.metrics.physicalBytesComplete === true && !accessFailed,
             revalidationComplete: revalidated,
             capacity,
             capacityExceeded,
             directories,
             incomplete,
         },
-        observedDistinctBytes: checks.D09.metrics.observedDistinctReferencedBytes ?? null,
     };
 }

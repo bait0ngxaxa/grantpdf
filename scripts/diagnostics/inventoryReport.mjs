@@ -61,15 +61,15 @@ function describeRecord(record, coverage) {
         storageCategory: category(record.path),
         pathId: record.path === null ? null : opaqueId(record.path),
         pathValid: record.path !== null,
-        observedBytes: record.size,
-        observedMinusMetadataBytes: record.size === null ? null : record.size - record.bytes,
+        observedBytes: record.physicalUnknown ? null : record.size,
+        observedMinusMetadataBytes: record.physicalUnknown || record.size === null ? null : record.size - record.bytes,
         fileExists:
-            record.size !== null
+            record.physicalUnknown ? null : record.size !== null
                 ? true
                 : record.error === "missing" && coverage.directories[category(record.path)].verification === "VERIFIED"
                   ? false
                   : null,
-        metadataReadable: record.size !== null,
+        metadataReadable: !record.physicalUnknown && record.size !== null,
         hardLinkCount: record.links,
         pathShared: shared ? true : record.path !== null && coverage.referencesComplete ? false : null,
         pathReferenceCount: record.path === null ? null : record.references,
@@ -81,7 +81,7 @@ function describeRecord(record, coverage) {
         classification: record.classification,
         reasons: [...record.reasons].sort(),
         metadataReviewCandidate: record.readiness.metadata === "METADATA_REVIEW_CANDIDATE",
-        quotaImpactDeterminable: live ? !record.unresolved && !shared && record.reservation !== "UNKNOWN" : true,
+        quotaImpactDeterminable: !record.unresolved && (!live || (!shared && record.reservation !== "UNKNOWN")),
         manualInvestigationRequired: record.finding,
         readiness: record.readiness,
     };
@@ -112,7 +112,8 @@ function policyTotals(accounts, definitive, pick) {
         accountsComplete: count(results, ({ result }) => result.status === "COMPLETE"),
         accountsAssumptionDependent: count(results, ({ result }) => result.status === "ASSUMPTION_DEPENDENT"),
         accountsUnresolved: unresolved.length,
-        unresolvedAccountsRecordedBytes: total(unresolved, ({ account }) => account.recordedBytes ?? 0n),
+        unresolvedAccountsRecordedBytes: unresolved.some(({ account }) => account.recordedBytes === null)
+            ? null : total(unresolved, ({ account }) => account.recordedBytes),
         accountsOverLimit: count(results, ({ result }) => result.overLimit === true),
         accountsOverLimitUnknown: count(results, ({ result }) => result.overLimit === null),
     };
@@ -192,6 +193,26 @@ export function buildInventoryReport({ evidence, inventory, options, startedAt, 
 
     const records = inventory.records.filter(inScope);
     const uploaders = new Set(records.map((record) => record.userId));
+    // Keep first-pass samples intact. Current matches select accounts, never synthetic records.
+    let incoming = 0;
+    for (const row of evidence.late.records) {
+        if (!inScope(row)) continue;
+        uploaders.add(row.userId);
+        incoming++;
+    }
+    const changedMembership = new Set();
+    for (const record of inventory.records) {
+        if (!record.current) continue;
+        if (inScope(record.current)) {
+            uploaders.add(record.current.userId);
+            if (!inScope(record)) {
+                changedMembership.add(record.path);
+                incoming++;
+            }
+        } else if (inScope(record)) changedMembership.add(record.path);
+    }
+    const createdAccounts = count([...evidence.late.accounts], (id) =>
+        (userId === null || id === userId) && (projectId === null || uploaders.has(id)));
     const accounts = inventory.accounts.filter(
         (account) => (userId === null || account.userId === userId) && (projectId === null || uploaders.has(account.userId)),
     );
@@ -208,26 +229,33 @@ export function buildInventoryReport({ evidence, inventory, options, startedAt, 
     const legacy = records.filter((record) => record.reasons.has("LEGACY_ZERO_WITH_PHYSICAL_BYTES"));
     const copyBytes = groups.map((group) => group.potentialAdditionalCopyBytes);
     const has = (...reasons) => (record) => reasons.some((reason) => record.reasons.has(reason));
-    const observed = distinctBytes(records);
+    const stablePaths = records.filter((record) => !record.physicalUnknown && !changedMembership.has(record.path));
+    const observed = distinctBytes(stablePaths);
     const isChanged = (item) => item.changed;
     const unsettled =
         count(records, isChanged) +
         count(accounts, (account) => account.reasons.includes("EVIDENCE_CHANGED")) +
-        (filtered ? 0 : evidence.late.records + evidence.late.accounts);
+        incoming + createdAccounts;
 
     const incompleteReasons = [
         ...problems,
         ...coverage.incomplete,
-        ...(filtered && !accounts.length && !records.length ? ["filterMatchedNothing"] : []),
+        ...(filtered && !accounts.length && !records.length && !incoming && !createdAccounts
+            ? ["filterMatchedNothing"] : []),
     ];
     const complete = !incompleteReasons.length && coverage.physicalComplete && coverage.definitive;
 
     const accountTotal = (key) => total(accounts, (account) => account[key] ?? 0n);
-    const final = (bytes) => (coverage.definitive ? bytes : null);
-    const policyA = policyTotals(accounts, coverage.definitive, (account) => account.policyA);
-    const policyB = policyTotals(accounts, coverage.definitive, (account) => account.policyB);
+    const unattributed = count(records, (record) =>
+        (record.changed || record.state !== FILE_DELETION_STATUS.DELETED) &&
+        (!record.parentExists || !record.ownerExists || !evidence.users.has(record.userId)));
+    const accounted = complete && !unattributed && !unsettled;
+    const logicalKnown = accounted && accounts.every((account) => account.logicalBytes !== null);
+    const physicalKnown = complete && !incoming && stablePaths.length === records.length;
+    const policyA = policyTotals(accounts, accounted, (account) => account.policyA);
+    const policyB = policyTotals(accounts, accounted, (account) => account.policyB);
     const scenario = (key) =>
-        policyTotals(accounts, coverage.definitive, ({ policyA: a }) => a.sharedOutcomes?.[key] ?? a);
+        policyTotals(accounts, accounted, ({ policyA: a }) => a.sharedOutcomes?.[key] ?? a);
 
     const unknownReservations = (account) => account.historicalReservationEvidence.unknownRecordCount > 0;
     const decisions = {
@@ -243,7 +271,8 @@ export function buildInventoryReport({ evidence, inventory, options, startedAt, 
         BALANCE_INVESTIGATION: count(
             accounts,
             ({ recordedBytes, logicalBytes, historicalReservationEvidence: { status } }) =>
-                recordedBytes !== logicalBytes && status !== "BALANCE_MATCHES_SUPPORTED_RECORDS_ONLY",
+                recordedBytes !== null && logicalBytes !== null && recordedBytes !== logicalBytes &&
+                status !== "BALANCE_MATCHES_SUPPORTED_RECORDS_ONLY",
         ),
         OVER_LIMIT_HANDLING: count(accounts, (account) => account.currentOverLimit || account.potentialOverLimit),
         ORPHAN_INVESTIGATION: orphans?.found ?? 0,
@@ -281,8 +310,8 @@ export function buildInventoryReport({ evidence, inventory, options, startedAt, 
             // Unstable observations in the whole database, not corruption.
             changedRecords: count(inventory.records, isChanged),
             changedAccounts: count([...evidence.users.values()], isChanged),
-            createdRecords: evidence.late.records,
-            createdAccounts: evidence.late.accounts,
+            createdRecords: evidence.late.records.length,
+            createdAccounts: evidence.late.accounts.size,
         },
         summary: {
             scope: filtered ? "FILTERED" : "ALL",
@@ -305,19 +334,20 @@ export function buildInventoryReport({ evidence, inventory, options, startedAt, 
             ),
             accountsCurrentlyOverLimit: count(accounts, (account) => account.currentOverLimit === true),
             accountsPotentiallyOverLimit: count(accounts, (account) => account.potentialOverLimit === true),
-            recordedBytes: final(accountTotal("recordedBytes")),
+            recordedBytes: complete && !createdAccounts && !unattributed && accounts.every((a) => a.recordedBytes !== null)
+                ? accountTotal("recordedBytes") : null,
             knownRecordedBytes: accountTotal("recordedBytes"),
-            logicalBytes: final(accountTotal("logicalBytes")),
+            logicalBytes: logicalKnown ? accountTotal("logicalBytes") : null,
             knownLogicalBytes: accountTotal("logicalBytes"),
-            deletingMetadataBytes: final(accountTotal("deletingMetadataBytes")),
+            deletingMetadataBytes: logicalKnown ? accountTotal("deletingMetadataBytes") : null,
             knownDeletingMetadataBytes: accountTotal("deletingMetadataBytes"),
             // By distinct path in every state. Hard links may share the same blocks.
-            distinctReferencedPhysicalBytes: coverage.physicalComplete ? observed : null,
+            distinctReferencedPhysicalBytes: physicalKnown ? observed : null,
             knownDistinctReferencedPhysicalBytes: observed,
             verifiedLegacyPhysicalBytes: distinctBytes(legacy.filter((record) => !record.unresolved)),
             sharedReferenceGroups: groups.length,
             unresolvedSharedReferenceGroups: count(groups, (group) => group.potentialAdditionalCopyBytes === null),
-            potentialAdditionalCopyBytes: copyBytes.includes(null) ? null : total(copyBytes, (bytes) => bytes),
+            potentialAdditionalCopyBytes: !physicalKnown || copyBytes.includes(null) ? null : total(copyBytes, (bytes) => bytes),
             knownPotentialAdditionalCopyBytes: total(
                 copyBytes.filter((bytes) => bytes !== null),
                 (bytes) => bytes,
@@ -363,8 +393,10 @@ export function buildInventoryReport({ evidence, inventory, options, startedAt, 
                 proposedExemptBytes: policyB.complete
                     ? total(accounts, (account) => account.policyB.proposedExemptBytes)
                     : null,
-                unreservedReleaseRiskBytes: total(accounts, (account) => account.policyB.unreservedReleaseRiskBytes),
-                supportedByCurrentDataModel: !accounts.some((account) => account.policyB.requiresPerRecordReservation),
+                unreservedReleaseRiskBytes: accounted && accounts.every((a) => a.policyB.unreservedReleaseRiskBytes !== null)
+                    ? total(accounts, (account) => account.policyB.unreservedReleaseRiskBytes) : null,
+                supportedByCurrentDataModel: accounts.some((account) => account.policyB.requiresPerRecordReservation)
+                    ? false : policyB.complete ? true : null,
             },
         },
         manualDecisions,

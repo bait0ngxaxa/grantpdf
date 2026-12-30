@@ -535,7 +535,8 @@ describe("live production", () => {
     const during = (change) => (source) => {
         let reads = 0;
         return async (query) => {
-            if (query.sql.includes("FROM UserFile t") && ++reads === 2) await change(source.tables);
+            if (query.sql.includes("FROM UserFile t") && !query.sql.includes("WHERE t.id>?") && ++reads === 2)
+                await change(source.tables);
             return source.read(query);
         };
     };
@@ -562,6 +563,193 @@ describe("live production", () => {
         expect(report.manualDecisions.map(({ code }) => code)).toContain("RERUN_AFTER_CHANGES");
         expect(report.policyComparison.policyA.totalProposedUsageBytes).toBeNull();
         expect(report.exitCode).toBe(1);
+    });
+    const unresolved = {
+        status: "UNRESOLVED", proposedUsageBytes: null, proposedRemainingBytes: null,
+        proposedPercent: null, deltaBytes: null, overLimit: null,
+    };
+    function unstable(account) {
+        expect(account).toMatchObject({
+            reasons: expect.arrayContaining(["EVIDENCE_CHANGED"]),
+            readiness: { overall: "STORAGE_EVIDENCE_INCOMPLETE" },
+            policyA: unresolved, policyB: { ...unresolved, proposedExemptBytes: null },
+            policyComparison: { outcome: "UNDETERMINED", differenceBytes: null }, potentialOverLimit: null,
+        });
+        for (const result of Object.values(account.policyA.sharedOutcomes ?? {}))
+            expect(result).toMatchObject(unresolved);
+    }
+    function incompleteTotals(report, subtotal) {
+        const { policyA, policyB } = report.policyComparison;
+        for (const policy of [policyA, ...Object.values(policyA.sharedOutcomes), policyB])
+            expect(policy).toMatchObject({ complete: false, totalProposedUsageBytes: null, knownAccountsSubtotalBytes: subtotal });
+        expect(policyB.proposedExemptBytes).toBeNull();
+    }
+    it.each([
+        [[], [1, 2]], [["--user-id=1"], [1]], [["--user-id=2"], [2]],
+        [["--project-id=1"], [1, 2]], [["--project-id=7"], [2]], [["--project-id=7", "--user-id=2"], [2]],
+    ])("tracks both sides of a transfer under %j", async (flags, ids) => {
+        const data = await base();
+        data.users.push(user(0, 3));
+        data.owners = { 7: 3 };
+        const { account, report } = await inspect(data, {
+            flags: [...flags, "--batch-size=1"],
+            wrap: during(({ files }) => Object.assign(files[0], { userId: 2, projectId: 7 })),
+        });
+        expect(report.exitCode).toBe(1);
+        expect(report.manualDecisions.map((d) => d.code)).toContain("RERUN_AFTER_CHANGES");
+        for (const id of ids) unstable(account(id));
+        if (!flags.length) {
+            expect(account(3).policyA.proposedUsageBytes).toBe("0");
+            expect(report.summary.distinctReferencedPhysicalBytes).toBe("5");
+        } else expect(report.summary.distinctReferencedPhysicalBytes).toBeNull();
+        incompleteTotals(report, "0");
+    });
+    it("includes a new uploader within the same project and follows inherited attachment ownership", async () => {
+        const data = await base();
+        data.files[1].projectId = 2;
+        data.attachments = [{ id: 1, parent: 1, path: "documents/a", bytes: 2 }];
+        const { report, account, attachment } = await inspect(data, {
+            flags: ["--project-id=1"], wrap: during(({ files }) => { files[0].userId = 2; }),
+        });
+        unstable(account(1));
+        unstable(account(2));
+        expect(attachment(1).classification).toBe("EVIDENCE_CHANGED");
+        expect(report.summary.distinctReferencedPhysicalBytes).toBe("2");
+    });
+    it.each([[1, 99], [99, 2], [1, 3]])("tracks missing or new uploader %i → %i", async (from, to) => {
+        const data = await base();
+        data.files[0].userId = from;
+        const { report, account } = await inspect(data, { wrap: during(({ users, files }) => {
+            if (to === 3) users.push(user(2, 3));
+            files[0].userId = to;
+        }) });
+        unstable(account(from === 1 ? 1 : 2));
+        expect(report.accountAssessments).toHaveLength(2);
+        incompleteTotals(report, from === 1 ? "3" : "0");
+    });
+    it("follows attachment parent changes and shared paths across accounts", async () => {
+        const data = await base();
+        data.users.push(user(2, 3));
+        data.files.push(file(3, "documents/a", 2, { userId: 3 }));
+        data.attachments = [{ id: 1, parent: 1, path: "documents/a", bytes: 2 }];
+        const { report, account, attachment } = await inspect(data, {
+            wrap: during(({ attachments }) => { attachments[0].parent = 2; }),
+        });
+        expect(attachment(1).classification).toBe("EVIDENCE_CHANGED");
+        for (const id of [1, 2, 3]) unstable(account(id));
+        expect(report.summary.potentialAdditionalCopyBytes).toBeNull();
+    });
+    it.each([
+        ["deleted", "active"], ["deleted", "deleting"], ["active", "deleted"], ["deleting", "deleted"],
+        ["active", "deleting"], ["deleting", "active"], ["active", "unexpected"], ["unexpected", "active"],
+    ])("withdraws parent and attachment conclusions on %s → %s", async (from, to) => {
+        const data = await base();
+        data.users[0].recorded = 0;
+        data.files[0].state = from;
+        data.attachments = [{ id: 1, parent: 1, path: "documents/a", bytes: 2 }];
+        const { account, attachment, report } = await inspect(data, {
+            wrap: during(({ files }) => { files[0].state = to; }),
+        });
+        unstable(account(1));
+        expect(account(1).recordedBytes).toBe("0");
+        expect(attachment(1).quotaImpactDeterminable).toBe(false);
+        incompleteTotals(report, "3");
+    });
+    it("keeps a stable deleted reference outside quota", async () => {
+        const data = await base();
+        data.users[0].recorded = 0;
+        data.files[0].state = "deleted";
+        expect((await inspect(data)).account(1).policyA.proposedUsageBytes).toBe("0");
+    });
+    it.each(["active", "deleting", "unknown", "parent"])("does not omit unattributed %s evidence", async (state) => {
+        const data = await base();
+        data.users.shift();
+        if (state === "parent") {
+            data.files.shift();
+            data.attachments = [{ id: 1, parent: 99, path: "documents/a", bytes: 2 }];
+        } else data.files[0].state = state;
+        incompleteTotals((await inspect(data, { flags: ["--sample-limit=0"] })).report, "3");
+        expect((await inspect(data, { flags: ["--user-id=2"] })).report.exitCode).toBe(0);
+        data.users = [];
+        incompleteTotals((await inspect(data)).report, "0");
+    });
+    it.each(["account", "both", "removed"])("tracks account changes (%s)", async (mode) => {
+        const { report, account } = await inspect(await base(), { wrap: during(({ users, files }) => {
+            if (mode === "removed") users.shift();
+            else users.push(user(10, 3));
+            if (mode === "both") files.push(file(3, "documents/c", 10, { userId: 3 }));
+        }) });
+        incompleteTotals(report, mode === "removed" ? "3" : "5");
+        expect(account(2).policyA.proposedUsageBytes).toBe("3");
+        expect(report.exitCode).toBe(1);
+    });
+    it.each(["size", "gone", "appeared", "identity", "links", "path", "purged"])("excludes unstable physical paths (%s)", async (mode) => {
+        const data = await base();
+        const path = join(root, "documents/a");
+        data.files.push(file(3, "storage/documents/b", 3, { userId: 2 }));
+        if (mode === "appeared") await rm(path);
+        const { report, account } = await inspect(data, { wrap: during(async ({ files }) => {
+            if (mode === "size") await store({ "documents/a": 6 });
+            if (mode === "gone") await rm(path);
+            if (mode === "identity") await rename(path, join(root, "old"));
+            if (mode === "identity" || mode === "appeared") await store({ "documents/a": 2 });
+            if (mode === "links") await link(path, join(root, "other"));
+            if (mode === "path") files[0].path = "documents/c";
+            if (mode === "purged") files.shift();
+        }) });
+        expect(report.summary).toMatchObject({ distinctReferencedPhysicalBytes: null, knownDistinctReferencedPhysicalBytes: "3" });
+        expect(account(1).distinctReferencedPhysicalBytes).toBeNull();
+        expect(account(1).verifiedPrimaryPhysicalBytes).toBe("0");
+        expect(report.recordAssessments[0]).toMatchObject({ observedBytes: null, fileExists: null });
+        expect(report.exitCode).toBe(1);
+    });
+    it("withdraws shared physical estimates for every reference", async () => {
+        const data = await base();
+        data.files.push(file(3, "documents/a", 2, { userId: 2 }));
+        const { account, report } = await inspect(data, { wrap: during(() => store({ "documents/a": 6 })) });
+        unstable(account(1));
+        unstable(account(2));
+        expect(report.sharedReferenceGroups[0]).toMatchObject({ observedPhysicalBytes: null, potentialAdditionalCopyBytes: null });
+        expect(report.summary.knownDistinctReferencedPhysicalBytes).toBe("3");
+    });
+    it("reports new matches without inventing accounts or records, even with no samples", async () => {
+        const { report } = await inspect(await base(), {
+            flags: ["--user-id=3", "--project-id=9", "--sample-limit=0"],
+            wrap: during(({ files, users }) => {
+                users.push(user(2, 3));
+                files.push(file(3, "documents/c", 2, { userId: 3, projectId: 9 }));
+            }),
+        });
+        expect(report).toMatchObject({ exitCode: 1, summary: { accountsInspected: 0, distinctReferencedPhysicalBytes: null } });
+        expect(report.manualDecisions.map((d) => d.code)).toContain("RERUN_AFTER_CHANGES");
+        incompleteTotals(report, "0");
+    });
+    it("keeps a stable filtered account independent of an unrelated transfer", async () => {
+        const { report } = await inspect(await base(), {
+            flags: ["--user-id=2"], wrap: during(({ files }) => { files[0].userId = 99; }),
+        });
+        expect(report).toMatchObject({ exitCode: 0, summary: { distinctReferencedPhysicalBytes: "3" } });
+    });
+    it("distinguishes late access failure from a successful observation of change", async () => {
+        const { account, report } = await inspect(await base(), {
+            wrap: during(async () => {
+                await rename(join(root, "documents/a"), join(root, "old"));
+                await mkdir(join(root, "documents/a"));
+            }),
+        });
+        expect(report.coverage.incompleteReasons).toContain("physicalRevalidation");
+        expect(report.exitCode).toBe(2);
+        expect(report.summary.knownDistinctReferencedPhysicalBytes).toBe("3");
+        unstable(account(1));
+        incompleteTotals(report, "3");
+    });
+    it.each(["users", "files"])("bounds second-pass %s", async (table) => {
+        const { report } = await inspect(await base(), { capacity: 2, wrap: during(({ users, files }) => {
+            if (table === "users") users.push(user(0, 3));
+            else files.push(file(3, "documents/c", 1));
+        }) });
+        expect(report).toMatchObject({ exitCode: 2, coverage: { capacityExceeded: true }, summary: { distinctReferencedPhysicalBytes: null } });
+        incompleteTotals(report, "0");
     });
     it("drops an orphan candidate that gained a reference", async () => {
         const data = await base();
@@ -663,5 +851,7 @@ describe("report contract", () => {
             evidence, inventory: assessInventory(evidence), options: parseInventory([]), startedAt: "", problems: ["interrupted"],
         });
         expect(interrupted.exitCode).toBe(2);
+        expect(interrupted.summary.distinctReferencedPhysicalBytes).toBeNull();
+        expect(interrupted.policyComparison.policyA.totalProposedUsageBytes).toBeNull();
     });
 });

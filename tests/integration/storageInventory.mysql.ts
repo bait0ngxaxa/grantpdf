@@ -141,6 +141,16 @@ it("previews both policies on real rows and changes neither rows nor files", asy
         deletingMetadataBytes: "5", policyA: { proposedUsageBytes: "9" }, readiness: { overall: "PENDING_DELETION_BLOCKED" },
     });
     expect(report.sharedReferenceGroups).toHaveLength(3);
+    expect(report.policyComparison).toMatchObject({
+        policyA: {
+            complete: false, totalProposedUsageBytes: null, knownAccountsSubtotalBytes: "9",
+            sharedOutcomes: {
+                A1_SHARED_ONCE: { complete: false, knownAccountsSubtotalBytes: "226109" },
+                A2_INDEPENDENT_COPIES: { complete: true, totalProposedUsageBytes: "416423" },
+            },
+        },
+        policyB: { complete: true, totalProposedUsageBytes: "30843", proposedExemptBytes: "195290" },
+    });
     expect(report.sharedReferenceGroups.flatMap((group) => group.references)).toHaveLength(6);
 
     // Both tools read the same rows and must agree on every shared measurement.
@@ -184,5 +194,10 @@ it("reports a missing storage root as incomplete", () => {
     expect(child.status).toBe(2);
     const absent: Report = JSON.parse(child.stdout);
     expect(absent.coverage.status).toBe("INCOMPLETE");
+    expect(absent.summary.distinctReferencedPhysicalBytes).toBeNull();
+    expect(absent.policyComparison).toMatchObject({
+        policyA: { complete: false, totalProposedUsageBytes: null },
+        policyB: { complete: false, totalProposedUsageBytes: null, proposedExemptBytes: null },
+    });
     expect(absent.storageInventory.byReason).not.toHaveProperty("MISSING_ACTIVE_FILE");
 }, 30000);

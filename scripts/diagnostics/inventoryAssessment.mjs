@@ -235,7 +235,7 @@ function describeGroup(path, records, definitive) {
     const parents = new Set(attached.map((record) => record.parentId));
     const unsettled = records.some((record) => record.unresolved || record.changed);
     const pending = live.some((record) => record.state === State.DELETING);
-    const size = records[0].size;
+    const size = records.some((record) => record.physicalUnknown) ? null : records[0].size;
     const relations = [
         [uploaders === 1 && projects === 1 && primaries.length > 0 && attached.length > 0, "PRIMARY_AND_ATTACHMENT_SAME_ACCOUNT_AND_PROJECT"],
         [uploaders === 1 && primaries.length > 1, "MULTIPLE_PRIMARIES_SAME_ACCOUNT"],
@@ -285,7 +285,7 @@ function hardLinks(records) {
     return [...inodes.values()].map((paths) => ({
         records: [...paths.values()],
         opaqueIds: [...paths.keys()].map(opaqueId).sort(),
-        observedPhysicalBytes: [...paths.values()][0].size,
+        observedPhysicalBytes: [...paths.values()].some((record) => record.changed) ? null : [...paths.values()][0].size,
         linkCount: [...paths.values()][0].links,
         // Other names may be staging files, orphans or outside the storage root.
         linksWithoutReference: Math.max(0, [...paths.values()][0].links - paths.size),
@@ -443,7 +443,7 @@ function simulate(account, live, groups, coverage, limit) {
         knownExemptCandidateBytes: distinctBytes(exempt),
         // charge() releases every stored size, so correcting the metadata of an
         // exempt file would later give back bytes that were never reserved.
-        unreservedReleaseRiskBytes: parts.exemptReferenceBytes,
+        unreservedReleaseRiskBytes: solid ? parts.exemptReferenceBytes : null,
         requiresPerRecordReservation: unknown > 0,
     };
 
@@ -530,7 +530,8 @@ function assessAccount(user, records, groups, coverage, evidence, limit) {
     const account = { recorded: current.recorded, logical: current.logical, changed: user.changed };
     const simulation = simulate(account, live, groups, coverage, limit);
     const zero = live.filter((record) => record.reasons.has("LEGACY_ZERO_WITH_PHYSICAL_BYTES"));
-    const reasons = new Set(current.reasons);
+    const metadataKnown = coverage.definitive && !user.changed && live.every((r) => Object.values(State).includes(r.state));
+    const reasons = new Set(user.changed ? [] : current.reasons);
     for (const record of records)
         for (const reason of record.reasons) if (!harmless.has(reason)) reasons.add(reason);
     if (user.changed) reasons.add("EVIDENCE_CHANGED");
@@ -542,7 +543,7 @@ function assessAccount(user, records, groups, coverage, evidence, limit) {
     if (simulation.historicalReservationEvidence.unknownRecordCount) quotaStates.push("QUOTA_POLICY_DECISION_REQUIRED");
     // A difference that historical attachments do not account for has no file to blame.
     if (
-        current.recorded !== current.logical &&
+        metadataKnown && current.recorded !== current.logical &&
         simulation.historicalReservationEvidence.status !== "BALANCE_MATCHES_SUPPORTED_RECORDS_ONLY"
     )
         quotaStates.push("MANUAL_INVESTIGATION_REQUIRED");
@@ -553,26 +554,29 @@ function assessAccount(user, records, groups, coverage, evidence, limit) {
         reservation: strongest([pick("reservation"), ...blocked]),
     };
     readiness.overall = strongest(Object.values(readiness));
-    const verified = live.filter((record) => record.size !== null && !record.unresolved);
-    const overLimit = current.recorded === null ? null : current.recorded > limit;
+    const verified = live.filter((record) => !record.physicalUnknown && record.size !== null && !record.unresolved);
+    const physicalKnown = coverage.definitive && !user.membershipChanged &&
+        live.every((record) => !record.physicalUnknown && Object.values(State).includes(record.state));
+    const recorded = user.balanceChanged || !coverage.revalidationComplete ? null : current.recorded;
+    const overLimit = recorded === null ? null : recorded > limit;
     return {
         userId: user.id,
         accountStatus: ["active", "deleted"].includes(user.status) ? user.status : "unknown",
-        currentClassification: current.classification,
+        currentClassification: user.changed ? "EVIDENCE_CHANGED" : current.classification,
         quotaLimitBytes: limit,
-        recordedBytes: current.recorded,
-        logicalBytes: current.logical,
-        recordedMinusLogicalBytes: current.difference,
-        activePrimaryMetadataBytes: current.activePrimary,
-        activeAttachmentMetadataBytes: current.activeAttachments,
-        deletingMetadataBytes: current.deleting,
-        outstandingReleaseBytes: current.outstandingRelease,
-        currentRemainingBytes: current.recorded === null ? null : limit - current.recorded,
-        currentPercent: percent(current.recorded, limit),
+        recordedBytes: recorded,
+        logicalBytes: metadataKnown ? current.logical : null,
+        recordedMinusLogicalBytes: metadataKnown ? current.difference : null,
+        activePrimaryMetadataBytes: metadataKnown ? current.activePrimary : null,
+        activeAttachmentMetadataBytes: metadataKnown ? current.activeAttachments : null,
+        deletingMetadataBytes: metadataKnown ? current.deleting : null,
+        outstandingReleaseBytes: metadataKnown ? current.outstandingRelease : null,
+        currentRemainingBytes: recorded === null ? null : limit - recorded,
+        currentPercent: percent(recorded, limit),
         currentOverLimit: overLimit,
         verifiedPrimaryPhysicalBytes: distinctBytes(verified.filter((record) => record.kind === "PRIMARY")),
         verifiedAttachmentPhysicalBytes: distinctBytes(verified.filter((record) => record.kind === "ATTACHMENT")),
-        distinctReferencedPhysicalBytes: distinctBytes(verified),
+        distinctReferencedPhysicalBytes: physicalKnown ? distinctBytes(live) : null,
         verifiedHistoricalPhysicalBytes: distinctBytes(verified.filter((r) => r.reservation === "UNKNOWN")),
         liveRecordCount: live.length,
         legacyRecordCount: zero.length,
@@ -620,7 +624,7 @@ export function assessInventory(evidence, limit = STORAGE_QUOTA.MAX_BYTES) {
         record.references = group.count;
         record.reservation = reservationEvidence(record);
         record.reasons = recordReasons(record, group, coverage);
-        record.unresolved = isLive(record) && [...record.reasons].some((reason) => unresolvable.has(reason));
+        record.unresolved = record.changed || (isLive(record) && [...record.reasons].some((reason) => unresolvable.has(reason)));
         if (record.unresolved && record.path !== null) group.unresolved = true;
         record.readiness = recordReadiness(record, record.reasons, record.reservation);
         record.classification = classifications.find((reason) => record.reasons.has(reason)) ?? "INCOMPLETE_EVIDENCE";
