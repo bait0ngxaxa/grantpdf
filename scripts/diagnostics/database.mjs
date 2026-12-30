@@ -24,7 +24,7 @@ const documents = [
 const states = ["processing", "completed", "failed", "recovery_required"];
 const safe = (set, value) => (Object.values(set).includes(value) ? value : "unknown");
 /** Stable category of deletion_last_error. The raw text may hold a path. */
-const marker = (table) => sql`CASE
+export const marker = (table) => sql`CASE
  WHEN ${table}.deletion_last_error IS NULL THEN 'none'
  WHEN ${table}.deletion_last_error LIKE ${REVIEW + "%"} THEN 'review'
  WHEN CAST(${table}.deletion_last_error AS BINARY)=CAST(${ADMITTED} AS BINARY) THEN 'admitted'
@@ -33,6 +33,22 @@ const marker = (table) => sql`CASE
  WHEN ${table}.deletion_last_error LIKE 'V%:%' THEN 'unknown'
  ELSE 'legacy'
 END`;
+/** Keyset pages of one row per t.id. No offset scans or application transactions. */
+export async function* pages(read, projection, batchSize, signal) {
+    let cursor = null;
+    while (true) {
+        signal.throwIfAborted();
+        const where = cursor === null ? Prisma.empty : sql`WHERE t.id>${cursor}`;
+        const rows = await read(
+            sql`SELECT /*+ MAX_EXECUTION_TIME(15000) */ t.id, ${projection} ${where} ORDER BY t.id LIMIT ${batchSize}`,
+        );
+        yield rows;
+        if (rows.length < batchSize) return;
+        const next = rows.at(-1).id;
+        if (cursor !== null && next <= cursor) throw Error();
+        cursor = next;
+    }
+}
 const expired = sql`t.deleted_at IS NOT NULL AND t.purge_after<=NOW(6)`;
 
 /**
@@ -73,22 +89,11 @@ export async function inspectDatabase(read, c, options, signal, pathCapacity) {
             return false;
         }
     }
-    // Each projection has one row per t.id. No offset scans or application transactions.
     async function scan(name, checks, projection, visit, afterPage) {
         return run(name, checks, async () => {
-            let cursor = null;
-            while (true) {
-                signal.throwIfAborted();
-                const where = cursor === null ? Prisma.empty : sql`WHERE t.id>${cursor}`;
-                const rows = await read(
-                    sql`SELECT /*+ MAX_EXECUTION_TIME(15000) */ t.id, ${projection} ${where} ORDER BY t.id LIMIT ${options.batchSize}`,
-                );
+            for await (const rows of pages(read, projection, options.batchSize, signal)) {
                 for (const row of rows) visit(row);
                 if (afterPage) await afterPage(rows);
-                if (rows.length < options.batchSize) break;
-                const next = rows.at(-1).id;
-                if (cursor !== null && next <= cursor) throw Error();
-                cursor = next;
             }
         });
     }

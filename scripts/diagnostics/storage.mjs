@@ -2,8 +2,8 @@ import { lstat, opendir, realpath } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { createHash } from "node:crypto";
 
-const folders = ["documents", "attachments", "reports"];
-const digest = (path) => createHash("sha256").update(path).digest("hex");
+export const folders = ["documents", "attachments", "reports"];
+export const digest = (path) => createHash("sha256").update(path).digest("hex");
 export function normalize(raw) {
     if (typeof raw !== "string" || !raw || raw.includes("\0")) return { error: "invalidPath" };
     const relative = raw.replaceAll("\\", "/").replace(/^storage\//, "");
@@ -29,7 +29,11 @@ export async function metadata(root, path, stat = lstat) {
             if (info.isSymbolicLink()) return { error: "symbolicLink" };
             if (index === parts.length - 1)
                 return info.isFile()
-                    ? { size: info.size }
+                    ? {
+                          size: info.size,
+                          links: Number(info.nlink),
+                          identity: String(info.dev) + "-" + String(info.ino),
+                      }
                     : { error: info.isDirectory() ? "directory" : "specialFile" };
             if (!info.isDirectory()) return { error: "invalidPath" };
         }
@@ -54,8 +58,20 @@ async function identity(root, folder) {
     return String(info.dev) + "-" + String(info.ino);
 }
 
-// The override is internal to tests. The CLI never accepts a capacity option.
-export async function storageChecks(c, options, signal, capacity = 250000) {
+/**
+ * The capacity override is internal to tests. The CLI never accepts one.
+ *
+ * An observer receives the same evidence the checks use, so another report
+ * never needs its own path, directory or orphan rules. Unreferenced files only
+ * count once directory() confirms that their folder was traversed.
+ *
+ * @param {{
+ *   record(row: object, found: { path?: string, error?: string, size?: bigint, links?: number, identity?: string }): void,
+ *   unreferenced(folder: string, file: { key: string, size: number, links: number, changedAt: number, recent: boolean }): void,
+ *   directory(folder: string, verification: string, traversed: boolean): void,
+ * }} [observer]
+ */
+export async function storageChecks(c, options, signal, capacity = 250000, observer) {
     const { D06: files, D07: orphans, D08: meta, D09: quota } = c;
     // Digest to the first uploader seen, so both sides of a shared path are reported.
     const refs = new Map();
@@ -140,7 +156,7 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
                 files.issue(error, sample);
                 files.partial("invalid active reference");
             }
-            return;
+            return { error };
         }
         const key = digest(path);
         const duplicate = refs.has(key);
@@ -154,13 +170,13 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
             note(row.userId, "sharedReferences");
         } else if (refs.size < capacity) refs.set(key, row.userId);
         else tracking.capacityExceeded = true;
-        if (!deep) return;
+        if (!deep) return { path };
         const folder = path.split("/")[0];
         const d = directories[folder];
         const active = row.state === "active";
         d.expected++;
         if (active) d.expectedActive++;
-        if (!identities.has(folder)) return;
+        if (!identities.has(folder)) return { path, error: "directoryUnavailable" };
         const result = await metadata(root, path);
         if (result.error) {
             if (row.state === "deleting") {
@@ -180,7 +196,7 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
                 const buffer = examples.get(folder);
                 if (buffer.length < options.sampleLimit) buffer.push(sample);
             }
-            return;
+            return { path, error: result.error };
         }
         d.matched++;
         if (active) d.matchedActive++;
@@ -199,6 +215,7 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
             quota.count("physicalDiscrepancies");
             note(row.userId, "sizeMismatches");
         }
+        return { path, ...result };
     }
     const cutoff = Date.now() - 24 * 60 * 60 * 1000;
     async function walk(relative, depth, pending) {
@@ -222,7 +239,15 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
                 continue;
             }
             if (!info.isFile() || refs.has(digest(path))) continue;
-            if (Math.max(info.birthtimeMs, info.ctimeMs, info.mtimeMs) >= cutoff) pending.recent++;
+            const changedAt = Math.max(info.birthtimeMs, info.ctimeMs, info.mtimeMs);
+            observer?.unreferenced(path.split("/")[0], {
+                key: digest(path),
+                size: info.size,
+                links: info.nlink,
+                changedAt,
+                recent: changedAt >= cutoff,
+            });
+            if (changedAt >= cutoff) pending.recent++;
             else {
                 pending.count++;
                 if (pending.samples.length < options.sampleLimit)
@@ -278,6 +303,7 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
             orphans.count("recent", pending.recent);
             publish(orphans, "candidate", pending.count, pending.samples, "LOW");
         } else orphans.partial(folder + " reference or storage coverage incomplete");
+        observer?.directory(folder, d.verification, stable && walked);
     }
 
     return {
@@ -318,8 +344,14 @@ export async function storageChecks(c, options, signal, capacity = 250000) {
         async page(rows) {
             for (let i = 0; i < rows.length; i += options.concurrency) {
                 signal.throwIfAborted();
-                await Promise.all(rows.slice(i, i + options.concurrency).map(inspect));
+                const chunk = rows.slice(i, i + options.concurrency);
+                const found = await Promise.all(chunk.map(inspect));
+                if (observer) chunk.forEach((row, n) => observer.record(row, found[n]));
             }
+        },
+        /** Reads the current metadata of a normalized path without recording it. */
+        async current(path) {
+            return root ? metadata(root, path) : { error: "directoryUnavailable" };
         },
         async finish(readComplete = true) {
             tracking.trackedPaths = refs.size;
