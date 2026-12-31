@@ -44,7 +44,7 @@ export async function copyAttachmentFiles(
             const destinationPath = getStoragePath("attachments", fileName);
             const relativePath = getRelativeStoragePath("attachments", fileName);
 
-            const staged = await copyToStage(getFullPathFromStoragePath(file.storagePath), temporaryFilePath);
+            const staged = await copyToStage(getFullPathFromStoragePath(file.storagePath), temporaryFilePath, file.fileSize);
             try {
                 copiedPaths.push(await publishFile(staged, destinationPath));
             } catch (error) {

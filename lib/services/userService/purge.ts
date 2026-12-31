@@ -60,7 +60,7 @@ async function hardDeleteUserIfReady(
     return prisma.$transaction(async (tx) => {
         await lockStorageUser(tx, userId);
         await tx.$queryRaw`SELECT id FROM Project WHERE userId = ${userId} ORDER BY id FOR UPDATE`;
-        const account = await assertPurgeDue(tx, userId, now);
+        await assertPurgeDue(tx, userId, now);
         const result = await tx.user.deleteMany({
             where: {
                 id: userId,
@@ -74,7 +74,6 @@ async function hardDeleteUserIfReady(
                         },
                     },
                 },
-                storageUsedBytes: BigInt(0),
                 AND: buildNoSharedProjectDataWhere(userId),
             },
         });
@@ -86,11 +85,7 @@ async function hardDeleteUserIfReady(
                 },
             });
             if (pendingFiles > 0) return USER_PURGE_OUTCOME.WAITING_FOR_FILES;
-            throw new DeletionBlocked(
-                account.storageUsedBytes === BigInt(0)
-                    ? "PURGE_RELATIONSHIP_OR_STATE"
-                    : "UNSAFE_QUOTA_RELEASE",
-            );
+            throw new DeletionBlocked("PURGE_RELATIONSHIP_OR_STATE");
         }
 
         await tx.auditLog.create({
@@ -143,11 +138,14 @@ async function processUser(
     try {
         await markUserFilesDeleting(userId, now);
         // Recorded at once, so a later failure of this account cannot hide it.
-        recordFiles(await reconcileDeletingFiles({
+        const reconciliation = await reconcileDeletingFiles({
             userId,
             now: frozenTime,
             limit: PURGE_FILE_BATCH_LIMIT,
-        }));
+        });
+        recordFiles(reconciliation);
+        // A failed reconciliation may have lost a row, even if no live row remains.
+        if (reconciliation.failed) return USER_PURGE_OUTCOME.WAITING_FOR_FILES;
 
         const outcome = await hardDeleteUserIfReady(userId, now);
         if (outcome === USER_PURGE_OUTCOME.PURGED) return outcome;

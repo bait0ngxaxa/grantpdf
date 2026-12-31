@@ -1,6 +1,7 @@
 import fs, { type FileHandle } from "fs/promises";
 import path from "node:path";
-import { createReadStream, type BigIntStats } from "node:fs";
+import { checkCapacity, storageWriteFailure } from "./capacity";
+import type { BigIntStats } from "node:fs";
 
 export interface OwnedFile {
     path: string;
@@ -33,16 +34,22 @@ export async function removeOwnedFile(file: OwnedFile): Promise<void> {
 
 export async function stageFile(
     temporary: string,
+    bytes: number,
     write: (handle: FileHandle) => Promise<void>,
 ): Promise<OwnedFile> {
+    await checkCapacity(path.dirname(temporary), bytes);
     if (!(await fs.lstat(path.dirname(temporary))).isDirectory()) throw Error("INVALID_STORAGE_DIRECTORY");
-    const handle = await fs.open(temporary, "wx");
+    const handle = await fs.open(temporary, "wx").catch(storageWriteFailure);
     let owned: OwnedFile | undefined;
     try {
         try {
             const { dev, ino } = await handle.stat({ bigint: true });
             owned = { path: temporary, dev, ino };
             await write(handle);
+            if ((await handle.stat({ bigint: true })).size !== BigInt(bytes)) {
+                throw Error("STORAGE_SIZE_MISMATCH");
+            }
+            await handle.sync();
         } finally {
             await handle.close();
         }
@@ -50,10 +57,19 @@ export async function stageFile(
     } catch (error) {
         if (owned) await removeOwnedFile(owned);
         else console.error("STORAGE_CLEANUP_UNRESOLVED", { operation: "identifyTemporary" });
-        throw error;
+        storageWriteFailure(error);
     }
 }
 
-export async function copyToStage(source: string, temporary: string): Promise<OwnedFile> {
-    return stageFile(temporary, handle => fs.writeFile(handle, createReadStream(source)));
+export async function copyToStage(source: string, temporary: string, bytes: number): Promise<OwnedFile> {
+    const input = await fs.open(source, "r");
+    try {
+        const stat = await input.stat({ bigint: true });
+        if (!stat.isFile() || stat.size !== BigInt(bytes)) throw Error("STORAGE_SOURCE_MISMATCH");
+        return await stageFile(temporary, bytes, handle =>
+            fs.writeFile(handle, input.createReadStream({ autoClose: false, end: bytes - 1 })),
+        );
+    } finally {
+        await input.close().catch(() => console.error("STORAGE_SOURCE_CLOSE_FAILED"));
+    }
 }

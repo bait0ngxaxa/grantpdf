@@ -14,15 +14,10 @@ const ages = [
 const questions = {
     COMPLETE_INSPECTION_FIRST: "Resolve the coverage problems and run the inventory again before using any conclusion.",
     RERUN_AFTER_CHANGES: "Data changed during the inspection. Run again before reading the affected accounts.",
-    HISTORICAL_BILLING_POLICY: "Should verified historical files be charged (Policy A) or stay exempt (Policy B)?",
-    HISTORICAL_RESERVATION_EVIDENCE: "Which historical files were charged when they were stored? The metadata cannot prove it.",
-    RESERVATION_MODEL: "Policy B needs a durable reserved size per record before any metadata is corrected.",
-    SHARED_PATH_HANDLING: "Should shared files stay shared (A1) or become independent copies (A2)?",
+    SHARED_PATH_HANDLING: "Verify parents and ownership before planning independent attachment copies.",
     CROSS_ACCOUNT_OWNERSHIP: "Which account owns a file that several accounts reference?",
     PENDING_DELETION_RESOLUTION: "Let pending deletions finish or review them before judging their accounts.",
     RECORD_INVESTIGATION: "Compare missing, mismatched or inconsistent records with backups and audit history.",
-    BALANCE_INVESTIGATION: "Explain balances that historical attachments do not account for.",
-    OVER_LIMIT_HANDLING: "What happens to accounts that exceed the quota now or under a policy?",
     ORPHAN_INVESTIGATION: "Compare unreferenced files with backups and history. They are not proven unused.",
 };
 
@@ -261,24 +256,13 @@ export function buildInventoryReport({ evidence, inventory, options, startedAt, 
     const scenario = (key) =>
         policyTotals(accounts, accounted, ({ policyA: a }) => a.sharedOutcomes?.[key] ?? a);
 
-    const unknownReservations = (account) => account.historicalReservationEvidence.unknownRecordCount > 0;
     const decisions = {
         COMPLETE_INSPECTION_FIRST: incompleteReasons.length,
         RERUN_AFTER_CHANGES: unsettled,
-        HISTORICAL_BILLING_POLICY: count(accounts, unknownReservations),
-        HISTORICAL_RESERVATION_EVIDENCE: count(records, (record) => record.reservation === "UNKNOWN"),
-        RESERVATION_MODEL: count(accounts, (account) => account.policyB.requiresPerRecordReservation),
         SHARED_PATH_HANDLING: count(groups, (group) => group.liveReferenceCount > 1),
         CROSS_ACCOUNT_OWNERSHIP: count(groups, (group) => group.ownershipAmbiguous),
         PENDING_DELETION_RESOLUTION: count(records, has("PENDING_DELETION")),
         RECORD_INVESTIGATION: count(records, (record) => record.readiness.overall === "MANUAL_INVESTIGATION_REQUIRED"),
-        BALANCE_INVESTIGATION: count(
-            accounts,
-            ({ recordedBytes, logicalBytes, historicalReservationEvidence: { status } }) =>
-                recordedBytes !== null && logicalBytes !== null && recordedBytes !== logicalBytes &&
-                status !== "BALANCE_MATCHES_SUPPORTED_RECORDS_ONLY",
-        ),
-        OVER_LIMIT_HANDLING: count(accounts, (account) => account.currentOverLimit || account.potentialOverLimit),
         ORPHAN_INVESTIGATION: orphans?.found ?? 0,
     };
     const manualDecisions = Object.entries(decisions)
@@ -292,6 +276,7 @@ export function buildInventoryReport({ evidence, inventory, options, startedAt, 
 
     return {
         schemaVersion: 1,
+        accountingStatus: "RETIRED_INFORMATIONAL_ONLY",
         readOnly: true,
         mutationsPerformed: 0,
         repairImplemented: false,
@@ -416,6 +401,7 @@ export function buildInventoryReport({ evidence, inventory, options, startedAt, 
             ? listedRecords.slice(0, sampleLimit).map((record) => describeRecord(record, coverage))
             : [],
         limitations: [
+            "Quota simulations and balances are historical only. Do not use for repair.",
             "MySQL and the filesystem are not one snapshot. Changes that revert between both reads stay unnoticed.",
             "Policy results are hypothetical and never approve a balance, a file size or a deletion.",
             "Reservation evidence comes from metadata and repository history. No per-record ledger exists.",

@@ -77,7 +77,7 @@ async function untouched(userId: number, file: { id: number; storagePath: string
     expect(await audits(userId)).toBe(0);
 }
 function outcomes(result: UserPurgeResult): number {
-    return result.purged + result.waitingForFiles + result.blockedBySharedProjects + result.blockedByQuota +
+    return result.purged + result.waitingForFiles + result.blockedBySharedProjects +
         result.blockedByStorageIntegrity + result.blockedBySafetyLimit + result.noLongerEligible +
         result.alreadyPurged + result.failed;
 }
@@ -238,7 +238,7 @@ describe("file reconciliation in purge results", () => {
             fileReconciliation: { scanned: 4, completed: 3, failed: 1 },
         });
         expect(outcomes(result)).toBe(result.scanned);
-        expect((await prisma.user.findUniqueOrThrow({ where: { id: partial } })).storageUsedBytes).toBe(BigInt(6));
+        expect((await prisma.user.findUniqueOrThrow({ where: { id: partial } })).storageUsedBytes).toBe(BigInt(6 * files.length));
     });
 
     it("keeps the file results when the hard delete rolls back", async () => {
@@ -453,6 +453,8 @@ describe("candidates that changed after selection", () => {
 
     it.each([
         ["active", null, "FINAL_STATE_CHANGED"],
+        ["deleting", "REVIEW:UNSAFE_QUOTA_RELEASE", "UNVERIFIED_ADMISSION"],
+        ["deleting", "REVIEW:STORAGE_QUOTA_RELEASE_FAILED", "UNVERIFIED_ADMISSION"],
         ["deleting", "REVIEW:FILE_SHARED_REFERENCE", "UNVERIFIED_ADMISSION"],
     ])("preserves a file that became %s with marker %s", async (deletionStatus, deletionLastError, reason) => {
         const id = await createUser();
@@ -499,9 +501,9 @@ describe("candidates that changed after selection", () => {
         await due(other);
         beforeLoad(() => prisma.userFile.delete({ where: { id: file.id } }));
         const result = await purge();
-        // The remaining balance has no file to explain it, so the account stays.
+        // Failed reconciliation prevents purge even when the record vanished.
         expect(result).toMatchObject({
-            scanned: 2, purged: 1, blockedByQuota: 1, failed: 0, fileReconciliation: unresolved,
+            scanned: 2, purged: 1, waitingForFiles: 1, failed: 0, fileReconciliation: unresolved,
         });
         expect(outcomes(result)).toBe(result.scanned);
         expect(await balance(id)).toBe(BigInt(6));

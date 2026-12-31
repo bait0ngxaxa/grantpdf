@@ -107,6 +107,7 @@ function validateReportFile(file: File): string | null {
     );
     if (!isAllowed) return "ไม่รองรับประเภทไฟล์นี้";
 
+    if (file.size === 0) return "ไม่สามารถอัปโหลดไฟล์ว่างได้";
     if (file.size > getMaxUploadSizeBytesByFileName(file.name)) {
         const maxSizeMb = getMaxUploadSizeMbByFileName(file.name);
         return `ไฟล์มีขนาดใหญ่เกินไป (สูงสุด ${maxSizeMb}MB)`;

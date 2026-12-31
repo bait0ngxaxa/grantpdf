@@ -1,4 +1,5 @@
 import type { Prisma } from "@prisma/client";
+import { storageWriteFailure } from "./capacity";
 import fs from "fs/promises";
 import path from "node:path";
 import { prisma } from "@/lib/server/db";
@@ -45,7 +46,7 @@ export async function publishFile(
     } catch (error) {
         // No acknowledged exclusive creation. Never compensate the destination.
         console.error("STORAGE_PUBLICATION_UNCONFIRMED", { operation: "link" });
-        throw error;
+        storageWriteFailure(error);
     }
     try {
         await detachTemporary(source, target);
@@ -62,6 +63,6 @@ export async function publishFile(
             console.error("STORAGE_CLEANUP_UNRESOLVED", { operation: "verifyTemporary" });
         }
         console.error("STORAGE_PUBLICATION_FAILED", { operation: "verifyLink" });
-        throw error;
+        storageWriteFailure(error);
     }
 }

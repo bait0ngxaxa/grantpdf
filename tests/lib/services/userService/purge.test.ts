@@ -44,7 +44,7 @@ function createTransactionClient(): Record<string, unknown> {
     return {
         // Serves the row locks and the lifecycle, which MySQL evaluates.
         $queryRaw: vi.fn().mockResolvedValue([{
-            id: 7, status: "deleted", storageUsedBytes: BigInt(0), purgeAfter: new Date(0),
+            id: 7, status: "deleted", purgeAfter: new Date(0),
             unscheduled: 0, ordered: 1, due: 1, fractional: 0,
         }]),
         user: {
@@ -98,7 +98,6 @@ describe("purgeDeletedUsers", () => {
             blockedBySharedProjects: 0,
             failed: 0,
             processed: 1,
-            blockedByQuota: 0,
             blockedByStorageIntegrity: 0,
             blockedBySafetyLimit: 0,
             noLongerEligible: 0,
@@ -126,7 +125,6 @@ describe("purgeDeletedUsers", () => {
                         deletionStatus: { not: "deleted" },
                     },
                 },
-                storageUsedBytes: BigInt(0),
                 AND: { coOwnedProjects: { none: {} }, projectReports: { none: {} },
                     files: { none: { OR: [{ project: { userId: { not: 7 } } }, { projectReports: { some: {} } }] } },
                 projects: {
@@ -186,7 +184,6 @@ describe("purgeDeletedUsers", () => {
             .mockResolvedValueOnce({ scanned: 5, completed: 3, failed: 2 })
             .mockRejectedValueOnce(new Error("DB_DOWN"))
             .mockResolvedValueOnce({ scanned: 1, completed: 1, failed: 0 });
-        mocks.userDeleteMany.mockResolvedValueOnce({ count: 0 });
         const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
 
         await expect(purgeDeletedUsers()).resolves.toMatchObject({

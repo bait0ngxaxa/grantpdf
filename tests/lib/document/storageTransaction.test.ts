@@ -14,8 +14,10 @@ vi.mock("@/lib/server/db", () => ({
 
 vi.mock("fs/promises", () => ({
     default: {
+        statfs: async () => ({ bavail: BigInt(1000000), bsize: BigInt(4096) }),
         open: async () => ({
-            stat: async () => ({ dev: BigInt(1), ino: BigInt(2) }),
+            stat: async () => ({ dev: BigInt(1), ino: BigInt(2), size: BigInt(mocks.writeFile.mock.lastCall?.[0].byteLength ?? 0) }),
+            sync: vi.fn(),
             close: async () => undefined,
             writeFile: mocks.writeFile,
         }),

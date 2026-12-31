@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { createDocumentRequestHash } from "@/lib/services/documentRequestFingerprint";
 
@@ -18,6 +19,21 @@ function createFormData(
 }
 
 describe("createDocumentRequestHash", () => {
+    it("matches the previous staged digest for binary uploads and repeated fields", async () => {
+        const bytes = new Uint8Array([0, 255, 128, 13, 10]);
+        const file = new File([bytes], "เอกสาร.pdf", { type: "application/pdf" });
+        const form = new FormData();
+        form.set("file", file);
+        form.set("projectId", "12");
+        form.append("note", "a");
+        form.append("note", "b");
+        const digest = createHash("sha256").update(bytes).digest("hex");
+        const previous = await createDocumentRequestHash(form, {}, new Map([[file, digest]]));
+        expect(await createDocumentRequestHash(form)).toBe(previous);
+        form.set("file", file, "other.pdf");
+        expect(await createDocumentRequestHash(form)).not.toBe(previous);
+    });
+
     it("is stable when equivalent fields arrive in a different order", async () => {
         const first = createFormData("project-1", "file-a", "key-a");
         const second = new FormData();

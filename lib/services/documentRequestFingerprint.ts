@@ -30,7 +30,7 @@ function compareEntries(
     return left.index - right.index;
 }
 
-async function hashFileContent(file: File): Promise<string> {
+export async function hashFileContent(file: File): Promise<string> {
     const hash = createHash("sha256");
     const reader = file.stream().getReader();
 

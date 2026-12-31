@@ -44,7 +44,7 @@ function createTransactionClient(): Record<string, unknown> {
     return {
         // Serves the row locks and the lifecycle, which MySQL evaluates.
         $queryRaw: vi.fn().mockResolvedValue([{
-            id: 7, status: "deleted", storageUsedBytes: BigInt(0), purgeAfter: new Date(0),
+            id: 7, status: "deleted", purgeAfter: new Date(0),
             unscheduled: 0, ordered: 1, due: 1, fractional: 0,
         }]),
         user: {
@@ -99,7 +99,6 @@ describe("purgeDeletedUsers shared-project safety", () => {
             blockedBySharedProjects: 1,
             failed: 0,
             processed: 0,
-            blockedByQuota: 0,
             blockedByStorageIntegrity: 0,
             blockedBySafetyLimit: 0,
             noLongerEligible: 0,
@@ -179,7 +178,6 @@ describe("purgeDeletedUsers shared-project safety", () => {
             blockedBySharedProjects: 1,
             failed: 0,
             processed: 1,
-            blockedByQuota: 0,
             blockedByStorageIntegrity: 0,
             blockedBySafetyLimit: 0,
             noLongerEligible: 0,
@@ -235,7 +233,6 @@ describe("purgeDeletedUsers shared-project safety", () => {
             blockedBySharedProjects: 1,
             failed: 1,
             processed: 3,
-            blockedByQuota: 0,
             blockedByStorageIntegrity: 0,
             blockedBySafetyLimit: 0,
             noLongerEligible: 0,

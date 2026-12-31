@@ -14,7 +14,6 @@ const mocks = vi.hoisted(() => ({
     rename: vi.fn(),
     stat: vi.fn(),
     unlink: vi.fn(),
-    reserveStorageQuota: vi.fn(),
     notifyProjectDocumentUploaded: vi.fn(),
 }));
 
@@ -97,9 +96,6 @@ vi.mock("@/lib/services/notificationEventService", () => ({
     notifyProjectDocumentUploaded: mocks.notifyProjectDocumentUploaded,
 }));
 
-vi.mock("@/lib/services/storageQuotaService", () => ({
-    reserveStorageQuota: mocks.reserveStorageQuota,
-}));
 
 import { prisma } from "@/lib/server/db";
 import { saveDocumentToStorage } from "@/lib/document";
@@ -133,7 +129,6 @@ describe("approval handler attachment storage", () => {
         mocks.copyFile.mockImplementation(async (_source, temp) => temp);
         mocks.rename.mockImplementation(async (_source, dest) => dest);
         mocks.unlink.mockResolvedValue(undefined);
-        mocks.reserveStorageQuota.mockResolvedValue(true);
         mocks.userFileCreate.mockImplementation(
             async ({ data }: { data: { originalFileName: string } }) => ({
                 id: 99,
@@ -237,6 +232,7 @@ describe("approval handler attachment storage", () => {
         expect(mocks.copyFile).toHaveBeenCalledWith(
             "storage/attachments/source.pdf",
             "storage/tmp/tmp_copied-source.pdf",
+            128,
         );
         expect(mocks.rename).toHaveBeenCalledWith(
             "storage/tmp/tmp_copied-source.pdf",
@@ -249,18 +245,6 @@ describe("approval handler attachment storage", () => {
                 }),
             ],
         });
-        expect(mocks.reserveStorageQuota).toHaveBeenCalledWith(
-            1,
-            1,
-            expect.objectContaining({
-                userFile: expect.objectContaining({ create: mocks.userFileCreate }),
-            }),
-        );
-        expect(mocks.reserveStorageQuota).toHaveBeenCalledWith(
-            1,
-            128,
-            expect.any(Object),
-        );
         expect(mocks.userFileCreate).toHaveBeenCalledWith({
             data: expect.objectContaining({ fileSize: BigInt(1) }),
         });

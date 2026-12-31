@@ -1,5 +1,5 @@
 import { publishFile } from "@/lib/server/storage/publish";
-import { StorageCommitUnknown, lockFileAccess, persistStorage } from "@/lib/services/filePersistence";
+import { StorageCommitUnknown, fileSizeBytes, lockFileAccess, persistStorage } from "@/lib/services/filePersistence";
 import { type NextRequest, NextResponse } from "next/server";
 import { getFileResourceUrls } from "@/lib/domain/files";
 import { isGuardError, requireUserSession } from "@/lib/server/auth/guards";
@@ -20,7 +20,6 @@ import {
     IDEMPOTENCY_CODES,
     IDEMPOTENCY_MESSAGES,
     RATE_LIMIT,
-    STORAGE_QUOTA,
     getMaxUploadSizeBytesByFileName,
     getMaxUploadSizeMbByFileName,
     type IdempotencyCode,
@@ -38,7 +37,6 @@ import {
     validationErrorResponse,
     withIdempotencyOutcome,
 } from "@/lib/api/responses";
-import { publicApiError } from "@/lib/shared/http/apiError";
 import { buildProjectAccessWhere } from "@/lib/services/projectService";
 import {
     failUploadIdempotency,
@@ -52,8 +50,7 @@ import {
 } from "@/lib/services/documentIdempotencyService";
 import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
 import { notifyProjectDocumentUploaded } from "@/lib/services/notificationEventService";
-import { createDocumentRequestHash } from "@/lib/services/documentRequestFingerprint";
-import { reserveStorageQuota } from "@/lib/services/storageQuotaService";
+import { createDocumentRequestHash, hashFileContent } from "@/lib/services/documentRequestFingerprint";
 
 const generateUniqueFilename = (originalName: string): string => {
     const lastDotIndex = originalName.lastIndexOf(".");
@@ -79,6 +76,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     let idempotencyLeaseToken = "";
     let staged: OwnedFile | null = null;
     let committed = false;
+    let invalidContent: NextResponse | null = null;
     let published: OwnedFile | null = null;
     let stopHeartbeat: (() => void) | null = null;
     try {
@@ -166,11 +164,38 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         const maxSizeBytes = getMaxUploadSizeBytesByFileName(file.name);
         const maxSizeMb = getMaxUploadSizeMbByFileName(file.name);
 
+        if (file.size === 0) return validationErrorResponse("ไม่สามารถอัปโหลดไฟล์ว่างได้");
         if (file.size > maxSizeBytes) {
             return validationErrorResponse(
                 `ไฟล์มีขนาดใหญ่เกินไป (สูงสุด ${maxSizeMb}MB)`,
             );
         }
+
+        // Hash the server-parsed File before admission. Only a lease owner
+        // streams it again, checking the staged bytes against this digest.
+        const contentHash = await hashFileContent(file);
+        const requestHash = await createDocumentRequestHash(
+            formData,
+            {},
+            new Map([[file, contentHash]]),
+        );
+        const idempotency = await startUploadIdempotency(
+            request,
+            guard.userId,
+            "file_upload",
+            requestHash,
+        );
+        if (idempotency.type === "response") {
+            return idempotency.response;
+        }
+        const recordId = idempotency.recordId;
+        const leaseToken = idempotency.leaseToken;
+        idempotencyRecordId = recordId;
+        idempotencyLeaseToken = leaseToken;
+        stopHeartbeat = startDocumentIdempotencyHeartbeat({
+            recordId,
+            leaseToken,
+        });
 
         const fileSize = file.size;
         const uniqueFileName = generateUniqueFilename(file.name);
@@ -191,67 +216,34 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
         const streamedFile = await streamFileToPath(file, temporary);
         staged = streamedFile.staged;
+        if (streamedFile.contentHash !== contentHash) throw Error("UPLOAD_CONTENT_CHANGED");
         const mimeValidation = validateDetectedFileMime(
             file.name,
             streamedFile.detectedMime,
             streamedFile.officeStructure,
         );
         if (!mimeValidation.valid) {
-            await removeOwnedFile(staged);
-            staged = null;
-            return NextResponse.json(
+            invalidContent = NextResponse.json(
                 {
                     error: mimeValidation.error || "ประเภทไฟล์ไม่ถูกต้อง",
                     detectedMime: mimeValidation.detectedMime,
                 },
                 { status: 400 },
             );
+            throw Error("INVALID_UPLOAD_CONTENT");
         }
-
-        const requestHash = await createDocumentRequestHash(
-            formData,
-            {},
-            new Map([[file, streamedFile.contentHash]]),
-        );
-        const idempotency = await startUploadIdempotency(
-            request,
-            guard.userId,
-            "file_upload",
-            requestHash,
-        );
-        if (idempotency.type === "response") {
-            await removeOwnedFile(staged);
-            staged = null;
-            return idempotency.response;
-        }
-        const recordId = idempotency.recordId;
-        const leaseToken = idempotency.leaseToken;
-        idempotencyRecordId = recordId;
-        idempotencyLeaseToken = leaseToken;
-        stopHeartbeat = startDocumentIdempotencyHeartbeat({
-            recordId,
-            leaseToken,
-        });
 
         published = await publishFile(staged, destination);
         staged = null;
         const transactionResult = await persistStorage(async (tx) => {
             await lockFileAccess(tx, guard.userId, projectId);
-            const hasStorageQuota = await reserveStorageQuota(
-                guard.userId,
-                fileSize,
-                tx,
-            );
-            if (!hasStorageQuota) {
-                throw publicApiError(507, STORAGE_QUOTA.EXCEEDED_MESSAGE);
-            }
 
             const createdFile = await tx.userFile.create({
                 data: {
                     originalFileName: file.name,
                     storagePath: relativeStoragePath,
                     fileExtension,
-                    fileSize: BigInt(fileSize),
+                    fileSize: fileSizeBytes(fileSize),
                     userId: guard.userId,
                     projectId,
                 },
@@ -356,8 +348,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
                 });
             });
         }
-        console.error("FILE_UPLOAD_FAILED");
-        const response = publicErrorResponse(error, "ไม่สามารถอัปโหลดไฟล์ได้");
+        if (!invalidContent) console.error("FILE_UPLOAD_FAILED");
+        const response = invalidContent ?? publicErrorResponse(error, "ไม่สามารถอัปโหลดไฟล์ได้");
         return outcome ? withIdempotencyOutcome(response, outcome) : response;
     } finally {
         stopHeartbeat?.();

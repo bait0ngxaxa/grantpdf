@@ -7,7 +7,7 @@ const definitions = [
     ["Active physical files", "Verify mount and access before investigating missing files."],
     ["Orphan candidates", "Recheck old paths against backups and concurrent uploads."],
     ["Storage metadata", "Compare legacy zero sizes and shared references with storage."],
-    ["Uploader quota", "Review logical reservations and uncertain historical usage."],
+    ["File size integrity", "Review ambiguous sizes. Account balances and release simulations are retired historical data."],
     ["Report file relationships", "Verify submitter, project and primary file."],
     ["Report review state", "Compare review evidence with historical reviewer lifecycle."],
     ["Project lifecycle", "Distinguish archives from possible later writes."],
@@ -59,7 +59,7 @@ export function createChecks({ mode, sampleLimit }) {
                         this.samples.length = Math.min(sampleLimit, this.samples.length);
                     } else if (this.samples.length < sampleLimit) this.samples.push(data);
                 },
-                // D09 and D13 report affected records once while retaining overlapping reasons.
+                // Report affected records once while retaining overlapping reasons.
                 affected(reasons, data, level) {
                     if (!reasons.length) return;
                     for (const reason of reasons.slice(1)) this.count(reason);

@@ -32,7 +32,7 @@ export interface DocumentRecorder {
 }
 
 /**
- * Keeps project creation or restoration, the file record, quota and
+ * Keeps project creation or restoration, the file record and
  * idempotency completion in the caller's single persistence transaction.
  */
 export function createDocumentRecorder(

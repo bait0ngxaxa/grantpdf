@@ -6,7 +6,6 @@ const mocks = vi.hoisted(() => ({
     userFileCreate: vi.fn(),
     projectReportCreate: vi.fn(),
     notifyProjectReportSubmitted: vi.fn(),
-    reserveStorageQuota: vi.fn(),
     invalidateDashboardStats: vi.fn(),
 }));
 
@@ -16,9 +15,6 @@ vi.mock("@/lib/server/db", () => ({
     },
 }));
 
-vi.mock("@/lib/services/storageQuotaService", () => ({
-    reserveStorageQuota: mocks.reserveStorageQuota,
-}));
 
 vi.mock("@/lib/services/notificationEventService", () => ({
     notifyProjectReportSubmitted: mocks.notifyProjectReportSubmitted,
@@ -121,7 +117,6 @@ describe("createProjectReportWithFile idempotency", () => {
         mockedTransaction.mockImplementation(async (callback) =>
             callback(tx as never),
         );
-        mocks.reserveStorageQuota.mockResolvedValue(true);
         mocks.userFileCreate.mockResolvedValue({ id: 88 });
         mocks.projectReportCreate.mockResolvedValue(createReportRecord());
         mocks.notifyProjectReportSubmitted.mockResolvedValue(undefined);
@@ -171,6 +166,5 @@ describe("createProjectReportWithFile idempotency", () => {
     it("returns committed report when cache invalidation fails", async () => {
         mocks.invalidateDashboardStats.mockRejectedValueOnce(new Error("cache"));
         expect((await createProjectReportWithFile(createParams(vi.fn()))).id).toBe("41");
-        expect(mocks.reserveStorageQuota).toHaveBeenCalledOnce();
     });
 });

@@ -72,7 +72,7 @@ describe("user purge worker", () => {
         expect(console.error).toHaveBeenCalledTimes(2);
         expect(console.error).toHaveBeenCalledWith("USER_PURGE_PARTIAL_FAILURE", { source: "worker", ...failing });
 
-        mocks.purgeDeletedUsers.mockResolvedValue(purgeResult({ scanned: 1, blockedByQuota: 1 }));
+        mocks.purgeDeletedUsers.mockResolvedValue(purgeResult({ scanned: 1, blockedByStorageIntegrity: 1 }));
         await vi.advanceTimersByTimeAsync(59 * MINUTE);
         expect(console.warn).toHaveBeenCalledOnce();
         await vi.advanceTimersByTimeAsync(3 * MINUTE);

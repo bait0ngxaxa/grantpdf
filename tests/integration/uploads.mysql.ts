@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,8 @@ import { POST as uploadRoute } from "@/app/api/(file)/file-upload/route";
 import { POST as reportRoute } from "@/app/api/(user)/projects/[id]/reports/route";
 import { DELETE as deleteRoute } from "@/app/api/(user)/user-docs/[id]/route";
 import { prisma } from "@/lib/server/db";
+import { startDocumentIdempotency } from "@/lib/services/documentIdempotencyService";
+import { createDocumentRequestHash } from "@/lib/services/documentRequestFingerprint";
 import { REPORT_TYPES } from "@/lib/shared/constants";
 import { createUser, injectFaults, removeFixtures, waitForStatement } from "./support";
 import { testDatabase } from "./target";
@@ -58,9 +61,10 @@ afterAll(async () => {
 
 async function send(
     kind: Kind, key: string = randomUUID(), content = PDF, headers: Record<string, string> = {}, formUserId?: string,
+    filename = "รายงาน.pdf",
 ) {
     const body = new FormData();
-    body.set("file", new File([content], "รายงาน.pdf", { type: "application/pdf" }));
+    body.set("file", new File([content], filename, { type: "application/pdf" }));
     if (kind === "upload") body.set("projectId", String(projectId));
     else body.set("reportType", REPORT_TYPES.PROGRESS);
     if (formUserId !== undefined) body.set("userId", formUserId);
@@ -102,10 +106,106 @@ async function everything() {
 }
 const expecting = (id: number) => ({ "x-expected-user-id": String(id) });
 const once = (kind: Kind, times = 1) => ({
-    files: times, reports: kind === "report" ? times : 0, bytes: PDF.length * times, events: times, records: times, stored: times,
+    files: times, reports: kind === "report" ? times : 0, bytes: 0, events: times, records: times, stored: times,
+});
+
+it.each(["full", "unavailable"])("replays and rejects changed content before storage is %s", async mode => {
+    const key = randomUUID();
+    const original = await send("upload", key);
+    expect(original.status).toBe(200);
+    const before = await everything();
+    const stats = await fs.statfs(root, { bigint: true });
+    const capacity = vi.spyOn(fs, "statfs");
+    if (mode === "full") capacity.mockResolvedValue({ ...stats, bavail: BigInt(0) });
+    else capacity.mockRejectedValue(Error("unavailable"));
+    expect(await send("upload", key)).toMatchObject({ status: 200, replayed: "true", body: original.body });
+    expect(await send("upload", key, PDF.replace("1.7", "1.6"))).toMatchObject({
+        status: 409, outcome: "IDEMPOTENCY_PAYLOAD_MISMATCH",
+    });
+    expect(capacity).not.toHaveBeenCalled();
+    expect(await everything()).toEqual(before);
+});
+
+it("refuses replay after project membership is revoked", async () => {
+    session.userId = member;
+    const key = randomUUID();
+    expect((await send("upload", key)).status).toBe(200);
+    await prisma.projectCoOwner.deleteMany({ where: { projectId, coOwnerUserId: member } });
+    const before = await everything();
+    expect(await send("upload", key)).toMatchObject({ status: 404, replayed: null });
+    expect(await everything()).toEqual(before);
+});
+
+it("rejects an unexpired processing lease without checking capacity", async () => {
+    const key = randomUUID();
+    const form = new FormData();
+    form.set("file", new File([PDF], "รายงาน.pdf", { type: "application/pdf" }));
+    form.set("projectId", String(projectId));
+    expect(await startDocumentIdempotency({
+        userId: owner, documentType: "file_upload", idempotencyKey: key,
+        requestHash: await createDocumentRequestHash(form),
+    })).toMatchObject({ type: "started" });
+    const capacity = vi.spyOn(fs, "statfs");
+    expect(await send("upload", key)).toMatchObject({ status: 409, outcome: "IDEMPOTENCY_IN_PROGRESS" });
+    expect(capacity).not.toHaveBeenCalled();
+});
+
+async function expectFailedLease(kind: Kind) {
+    expect(await prisma.documentIdempotency.findMany({
+        where: { userId: owner }, select: { status: true, leaseToken: true, leaseExpiresAt: true },
+    })).toEqual([{ status: "failed", leaseToken: null, leaseExpiresAt: null }]);
+    expect(await state()).toEqual(once(kind, 0));
+}
+
+it("fails the acquired lease and removes staged invalid content", async () => {
+    expect(await send("upload", randomUUID(), "invalid file contents")).toMatchObject({
+        status: 400, outcome: "IDEMPOTENCY_FAILED",
+    });
+    await expectFailedLease("upload");
 });
 
 describe.each(KINDS)("%s", (kind) => {
+    it.each(["empty.pdf", "empty.docx"])("rejects %s before storage or lease creation", async filename => {
+        const capacity = vi.spyOn(fs, "statfs");
+        expect(await send(kind, randomUUID(), "", {}, undefined, filename)).toMatchObject({
+            status: 400, body: { error: "ไม่สามารถอัปโหลดไฟล์ว่างได้" },
+        });
+        expect(capacity).not.toHaveBeenCalled();
+        expect(await prisma.documentIdempotency.count({ where: { userId: owner } })).toBe(0);
+        expect(await state()).toEqual(once(kind, 0));
+    });
+
+    it("fails the lease when statfs fails and retries the same key", async () => {
+        const key = randomUUID();
+        vi.spyOn(fs, "statfs").mockRejectedValueOnce(Error("unavailable"));
+        expect(await send(kind, key)).toMatchObject({
+            status: 503, outcome: "IDEMPOTENCY_FAILED", body: { code: "STORAGE_CAPACITY_UNAVAILABLE" },
+        });
+        await expectFailedLease(kind);
+        expect((await send(kind, key)).status).toBe(200);
+        expect(await state()).toEqual(once(kind));
+    });
+
+    it("refuses staging without creating metadata or consuming the key", async () => {
+        const key = randomUUID();
+        vi.stubEnv("STORAGE_MIN_FREE_BYTES", String(Number.MAX_SAFE_INTEGER));
+        try {
+            expect(await send(kind, key)).toMatchObject({ status: 507, outcome: "IDEMPOTENCY_FAILED", body: { code: "STORAGE_CAPACITY_INSUFFICIENT" } });
+            await expectFailedLease(kind);
+        } finally {
+            vi.unstubAllEnvs();
+        }
+        expect((await send(kind, key)).status).toBe(200);
+        expect(await state()).toEqual(once(kind));
+    });
+
+    it.each([1073741824, 1073741825])("keeps legacy bytes frozen at %i", async bytes => {
+        expect((await state()).bytes).toBe(0);
+        await prisma.user.update({ where: { id: owner }, data: { storageUsedBytes: bytes } });
+        expect((await send(kind, randomUUID())).status).toBe(200);
+        expect(await state()).toEqual({ ...once(kind), bytes });
+    });
+
     it("stores one result when the committed response is lost and the request is retried", async () => {
         const run = prisma.$transaction.bind(prisma);
         vi.spyOn(prisma, "$transaction").mockImplementationOnce(async (operation: Parameters<typeof run>[0]) => {

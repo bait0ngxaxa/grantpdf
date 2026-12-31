@@ -1,8 +1,7 @@
-import { lockFileAccess, persistStorage } from "@/lib/services/filePersistence";
+import { fileSizeBytes, lockFileAccess, persistStorage } from "@/lib/services/filePersistence";
 import {
     isReportReviewStatus,
     REPORT_STATUS,
-    STORAGE_QUOTA,
     type ReportReviewStatus,
 } from "@/lib/shared/constants";
 import { prisma } from "@/lib/server/db";
@@ -27,7 +26,6 @@ import {
     sanitizeAdminProjectReport,
     sanitizeProjectReport,
 } from "./sanitizers";
-import { reserveStorageQuota } from "@/lib/services/storageQuotaService";
 import type {
     AdminProjectReport,
     CreateProjectReportParams,
@@ -52,21 +50,13 @@ export async function createProjectReportWithFile({
 }: CreateProjectReportParams): Promise<ProjectReport> {
     const report = await persistStorage(async (tx) => {
         await lockFileAccess(tx, userId, projectId);
-        const hasStorageQuota = await reserveStorageQuota(
-            userId,
-            fileSize,
-            tx,
-        );
-        if (!hasStorageQuota) {
-            throw publicApiError(507, STORAGE_QUOTA.EXCEEDED_MESSAGE);
-        }
 
         const userFile = await tx.userFile.create({
             data: {
                 originalFileName,
                 storagePath,
                 fileExtension,
-                fileSize: BigInt(fileSize),
+                fileSize: fileSizeBytes(fileSize),
                 userId,
                 projectId,
             },

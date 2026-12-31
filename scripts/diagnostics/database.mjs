@@ -3,13 +3,12 @@ import { Prisma } from "@prisma/client";
 import { readdir } from "node:fs/promises";
 import { REPORT_STATUS, REPORT_TYPES } from "../../lib/shared/constants/report.ts";
 import { PROJECT_STATUS } from "../../lib/shared/constants/projectStatus.ts";
-import { STORAGE_QUOTA } from "../../lib/shared/constants/storageQuota.ts";
 import { USER_LIFECYCLE_STATUS } from "../../lib/shared/constants/userLifecycle.ts";
 import { FILE_DELETION_STATUS } from "../../lib/shared/constants/fileDeletionStatus.ts";
 import { NOTIFICATION_AUDIENCE, NOTIFICATION_TYPE } from "../../lib/notifications/constants.ts";
 import { ROLES } from "../../lib/shared/constants/roles.ts";
 import { storageChecks } from "./storage.mjs";
-import { createAssessments } from "./quotaAssessment.mjs";
+import { createAssessments, LEGACY_QUOTA_BYTES } from "./quotaAssessment.mjs";
 
 const { sql } = Prisma;
 const documents = [
@@ -378,6 +377,7 @@ FROM UserFile t LEFT JOIN Project p ON p.id=t.projectId LEFT JOIN User u ON u.id
         outstandingReleaseBytes: 0n,
     };
     const assessments = createAssessments(options.sampleLimit);
+    quota.metrics.accountingStatus = "RETIRED_INFORMATIONAL_ONLY";
     quota.metrics.logicalQuotaComplete = false;
     const quotaScanComplete = await scan(
         "quota",
@@ -425,7 +425,7 @@ JOIN LATERAL (
 ) q ON TRUE`,
         (r) => {
             if (r.missingMetadata || r.recorded === null) {
-                quota.issue("missingMetadata", { userId: r.id });
+                quota.issue("missingMetadata", { userId: r.id }, "MEDIUM", true);
                 quota.partial("missing quota metadata");
                 assessments.add(r, disk.account(r.id));
                 return;
@@ -460,17 +460,11 @@ JOIN LATERAL (
                 reasons.push(recorded < logical ? "belowMetadata" : "aboveMetadata");
             if (largestRelease > recorded) reasons.push("individualReleaseRisk");
             if (outstanding > recorded) reasons.push("aggregateReleaseRisk");
-            if (recorded > STORAGE_QUOTA.MAX_BYTES) reasons.push("overLimit");
-            if (logical > STORAGE_QUOTA.MAX_BYTES) quota.count("logicalOverLimit");
-            quota.affected(
-                reasons,
-                sample,
-                largestRelease > recorded
-                    ? "HIGH"
-                    : reasons.every((reason) => reason === "ambiguous")
-                      ? "LOW"
-                      : "MEDIUM",
-            );
+            if (recorded > LEGACY_QUOTA_BYTES) reasons.push("overLimit");
+            if (logical > LEGACY_QUOTA_BYTES) quota.count("logicalOverLimit");
+            if (r.uncertain) quota.issue("ambiguous", { ...sample, reasons }, "LOW", true);
+            else if (reasons.length) quota.sample({ ...sample, reasons, historical: true });
+            for (const reason of reasons) if (reason !== "ambiguous") quota.count(reason);
         },
     );
     quota.metrics.logicalQuotaComplete = quotaScanComplete && !quota.metrics.missingMetadata;

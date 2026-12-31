@@ -52,11 +52,12 @@ it("reaches an eligible account behind a full page of blocked accounts", async (
     expect(await exists(eligible)).toBe(false);
 });
 
-it("blames the quota, not a shared project, when only the balance is wrong", async () => {
+it("purges an eligible account despite a frozen balance", async () => {
     const id = await createUser({ status: "deleted", deletedAt: now, purgeAfter: now, storageUsedBytes: BigInt(9) });
     const result = await purgeDeletedUsers({ now });
     expect(result.blockedBySharedProjects).toBe(0);
-    expect(await exists(id)).toBe(true);
+    expect(result.purged).toBe(1);
+    expect(await exists(id)).toBe(false);
 });
 
 it("reports a committed purge although the cache fails afterwards", async () => {
@@ -197,8 +198,6 @@ const changes = {
         prisma.project.create({ data: { userId: id, name: "late", coOwners: { create: { coOwnerUserId: await createUser() } } } })],
     "an own membership": ["blockedBySharedProjects", async (id: number) =>
         prisma.project.create({ data: { userId: await createUser(), name: "late", coOwners: { create: { coOwnerUserId: id } } } })],
-    "an unexplained balance": ["blockedByQuota", (id: number) =>
-        prisma.user.update({ where: { id }, data: { storageUsedBytes: BigInt(1) } })],
 } as const;
 it.each(Object.entries(changes))("rechecks %s right before the hard delete", async (_name, [counter, change]) => {
     const id = await dueUser();

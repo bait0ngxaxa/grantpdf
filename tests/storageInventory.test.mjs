@@ -14,7 +14,7 @@ import { parseInventory } from "../scripts/diagnostics/storage-inventory.mjs";
 import { collectEvidence } from "../scripts/diagnostics/inventoryEvidence.mjs";
 import { assessInventory, opaqueId, percent } from "../scripts/diagnostics/inventoryAssessment.mjs";
 import { buildInventoryReport, renderInventory } from "../scripts/diagnostics/inventoryReport.mjs";
-import { STORAGE_QUOTA } from "../lib/shared/constants/storageQuota.ts";
+import { LEGACY_QUOTA_BYTES as LIMIT } from "../scripts/diagnostics/quotaAssessment.mjs";
 
 vi.mock("node:fs/promises", async (original) => {
     const actual = await original();
@@ -25,7 +25,6 @@ vi.mock("node:fs/promises", async (original) => {
     return { ...actual, default: { ...actual, lstat }, lstat };
 });
 
-const LIMIT = STORAGE_QUOTA.MAX_BYTES;
 let root;
 beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), "inventory-"));
@@ -390,7 +389,7 @@ describe("quota simulation", () => {
             readOnly: true, mutationsPerformed: 0, repairImplemented: false, automaticRepairAllowed: false,
         });
         expect(report.manualDecisions.map(({ code }) => code)).toEqual([
-            "HISTORICAL_BILLING_POLICY", "HISTORICAL_RESERVATION_EVIDENCE", "RESERVATION_MODEL", "SHARED_PATH_HANDLING",
+            "SHARED_PATH_HANDLING",
         ]);
     });
     it("charges or exempts independent legacy files next to trusted reservations", async () => {
@@ -882,12 +881,12 @@ describe("report contract", () => {
         expect(renderInventory(first.report, "text")).toContain("policy B");
         expect(JSON.stringify(first.report)).not.toMatch(/attachments\/|documents\//);
     });
-    it("exits cleanly when nothing needs attention", async () => {
+    it.each([2, 0, 1073741825])("exits cleanly for intact files at legacy balance %i", async recorded => {
         await store({ "documents/a": 2 });
-        const { report } = await inspect({ users: [user(2)], files: [file(1, "documents/a", 2)] });
+        const { report } = await inspect({ users: [user(recorded)], files: [file(1, "documents/a", 2)] });
         expect(report).toMatchObject({
-            exitCode: 0, manualDecisions: [],
-            summary: { accountsUnaffected: 1, accountsFullyDeterminable: 1 },
+            exitCode: 0, manualDecisions: [], accountingStatus: "RETIRED_INFORMATIONAL_ONLY",
+            summary: { accountsUnaffected: 1, accountsFullyDeterminable: recorded === 2 ? 1 : 0 },
             policyComparison: { policyA: { complete: true, totalProposedUsageBytes: "2" } },
         });
     });
@@ -1062,7 +1061,7 @@ describe("A2 read-only planner", () => {
         await store({ "attachments/b": 169609, "documents/c": 158285, "reports/d": 30810, "reports/orphan": 7 });
         const evidence = await scan(data);
         const report = plan(evidence);
-        expect(report).toMatchObject({ orphanCandidates: 0, recentUnreferencedCount: 1, status: "REVIEWABLE_A2_PROPOSAL", exitCode: 1,
+        expect(report).toMatchObject({ policyStatus: "OBSOLETE_DO_NOT_EXECUTE", orphanCandidates: 0, recentUnreferencedCount: 1, status: "REVIEWABLE_A2_PROPOSAL", exitCode: 1,
             businessApprovalRequired: true, automaticRepairAllowed: false, mutationsPerformed: false });
         const [a] = report.accounts;
         expect(a.quota).toMatchObject({ recordedBytes: "30810", logicalBytes: "221100", additionalCopyBytes: "190290",
