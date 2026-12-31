@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "maintenance:storage-repair": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/maintenance/storage-repair.mjs",
     "diagnostics:integrity": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/diagnostics/data-integrity-check.mjs",
     "diagnostics:storage-repair-plan": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/diagnostics/storage-repair-plan.mjs",
     "diagnostics:storage-inventory": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/diagnostics/storage-inventory.mjs",
