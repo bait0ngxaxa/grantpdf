@@ -1,7 +1,8 @@
 import { planDigest } from "../diagnostics/repairPlan.mjs";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { check, Stop, uuid, directories, exclusive, privateJson, operations, save, publish } from "./files.mjs";
+import { check, Stop, uuid, directories, exclusive, privateJson, operations, save, publish,
+    runtimeUid, journalVersion, settleJournal, verifyCopy } from "./files.mjs";
 import { credentials, transaction, inspectMarker } from "./database.mjs";
 import { review, postcheck } from "./review.mjs";
 
@@ -11,6 +12,7 @@ const usage = `maintenance:storage-repair --policy=A2 --user-id=ID
 apply and resume also require --expected-binding=SHA256 --confirm-user-id=ID
   --backup-reference=REF --confirm-restored-backup --confirm-maintenance-window
 resume also requires the original --manifest and --expected-plan-digest.
+Run all modes as the non-root service UID configured in STORAGE_REPAIR_APP_UID.
 Set STORAGE_REPAIR_ROOT and DIAGNOSTICS_DATABASE_URL. Writes require STORAGE_REPAIR_DATABASE_URL.`;
 
 export function parse(args) {
@@ -49,20 +51,21 @@ export function parse(args) {
 }
 
 const reason = e => e instanceof Stop ? e.message : "OPERATION_FAILED";
-const summary = op => ({ operationId: op.id, userId: op.userId, phase: op.phase,
+const summary = op => ({ operationId: op.id, userId: op.userId, appUid: op.appUid, phase: op.phase,
     digest: op.digest, binding: op.binding, before: op.before, after: op.after,
     corrections: op.corrections.length, copies: op.copies.length, failure: op.failure });
 
 async function run(options, root, { reader, writer }) {
-    const { mode, userId, digest, binding, backup } = options;
+    const { mode, userId, digest, binding, backup, appUid } = options;
     const history = await operations(root);
     let op = history.find(item => item.id === options.id && item.userId === userId);
     if (mode === "status") {
         check(op && op.root === await directories(root), "NOT_FOUND");
-        return { ...summary(op), marker: await inspectMarker(reader, op) };
+        const { phase, ...record } = summary(op);
+        return { ...record, recordedPhase: phase, marker: await inspectMarker(reader, op), readability: "NOT_CHECKED" };
     }
     const manifest = await privateJson(options.manifest);
-    const fresh = prior => review(reader, root, userId, manifest, digest, prior);
+    const fresh = prior => review(reader, root, userId, manifest, digest, appUid, prior);
     if (mode === "verify") return { result: "REVIEWED", ...summary(await fresh()) };
     const pending = history.filter(item => item.phase !== "VERIFIED");
     if (mode === "apply") {
@@ -71,16 +74,22 @@ async function run(options, root, { reader, writer }) {
         check(!previous, "USE_RESUME");
         const proposal = await fresh();
         check(proposal.binding === binding, "WRONG_TARGET");
-        op = { ...proposal, id: randomUUID(), version: 1, started: new Date().toISOString(), backup };
+        op = { ...proposal, id: randomUUID(), version: journalVersion, started: new Date().toISOString(), backup };
         check(!await transaction(writer, root, op));
         await save(root, op, "PREPARED", true);
     } else {
-        check(op && op.digest === digest && op.binding === binding && op.backup === backup &&
+        check(op && op.appUid === appUid && op.digest === digest && op.binding === binding && op.backup === backup &&
             op.root === await directories(root) && pending.every(item => item === op), "RECOVERY_CONFLICT");
         check(manifest.planDigest === digest && planDigest(manifest) === digest, "INVALID_MANIFEST");
+        await settleJournal(root, op);
     }
     if (op.phase === "VERIFIED") {
         check(await inspectMarker(reader, op) === "PRESENT", "MARKER_MISSING");
+        try {
+            for (const copy of op.copies) await verifyCopy(root, copy, appUid, true);
+        } catch {
+            return { operationId: op.id, failure: "COMMITTED_UNVERIFIED" };
+        }
         return { result: "ALREADY_APPLIED", ...summary(op) };
     }
     let done = false, attempting = op.phase === "DB_COMMITTING" || op.failure === "COMMIT_INDETERMINATE";
@@ -117,7 +126,9 @@ async function run(options, root, { reader, writer }) {
         if (reason(e) === "COMMITTED_UNVERIFIED") op.committed = true;
         op.failure = done || op.committed ? "COMMITTED_UNVERIFIED" :
             attempting ? "COMMIT_INDETERMINATE" : reason(e);
-        try { await save(root, op, "NEEDS_REVIEW"); } catch { /* retain last durable phase */ }
+        try { await save(root, op, "NEEDS_REVIEW"); } catch {
+            return { operationId: op.id, failure: op.failure, journal: "JOURNAL_SAVE_FAILED" };
+        }
         return { ...summary(op), failure: op.failure };
     }
 }
@@ -126,6 +137,7 @@ export async function execute(args, env) {
     delete process.env.DEBUG;
     delete process.env.RUST_LOG;
     const options = parse(args);
+    options.appUid = runtimeUid(env.STORAGE_REPAIR_APP_UID);
     const urls = credentials(env, options.write);
     const root = env.STORAGE_REPAIR_ROOT;
     await directories(root);

@@ -48,6 +48,19 @@ it("compares the entire submitted document, even for self-consistent altered dig
     }
 });
 
+it("retains the uploader charge but refuses archived projects and former co-owners", () => {
+    const project = { id: 15, userId: 7, allowCoOwners: true, deleted_at: null };
+    const state = { users: [{ id: 6, status: "active" }], projects: [project],
+        members: [{ projectId: 15, coOwnerUserId: 6 }], attachments: [],
+        files: [{ id: 1, userId: 6, projectId: 15, deletion_status: "active", deletion_last_error: null, bytes: "50" }] };
+    expect(usage(state, 6)).toBe("50");
+    project.deleted_at = new Date();
+    expect(() => usage(state, 6)).toThrow("PROJECT_UNAVAILABLE");
+    project.deleted_at = null;
+    state.members = [];
+    expect(() => usage(state, 6)).toThrow("PROJECT_MEMBERSHIP_REQUIRED");
+});
+
 it("charges the uploader exactly up to the boundary and refuses invalid sizes", () => {
     const state = { users: [{ id: 6, status: "active" }], projects: [], members: [],
         files: [{ id: 1, userId: 6, projectId: null, deletion_status: "active", deletion_last_error: null,

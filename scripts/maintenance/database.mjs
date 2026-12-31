@@ -4,7 +4,7 @@ import { basename } from "node:path";
 import { connection, withReader } from "../diagnostics/reader.mjs";
 import { normalize } from "../diagnostics/storage.mjs";
 import { STORAGE_QUOTA } from "../../lib/shared/constants/storageQuota.ts";
-import { check, hash, directories, verifyFile } from "./files.mjs";
+import { check, hash, directories, verifyFile, verifyCopy } from "./files.mjs";
 
 const { sql, empty } = Prisma;
 
@@ -87,7 +87,8 @@ export function usage(state, id) {
             !f.deletion_next_attempt_at && BigInt(f.bytes) > 0n);
         if (f.projectId !== null) {
             const p = projects.get(f.projectId);
-            check(p && !p.deleted_at && (p.userId === id || (p.allowCoOwners && members.has(p.id))));
+            check(p && !p.deleted_at, "PROJECT_UNAVAILABLE");
+            check(p.userId === id || (p.allowCoOwners && members.has(p.id)), "PROJECT_MEMBERSHIP_REQUIRED");
         }
         live.add(f.id);
         total += BigInt(f.bytes);
@@ -126,7 +127,8 @@ export async function inspectMarker(url, op) {
 
 async function bindings(root, op) {
     check(await directories(root) === op.root);
-    for (const ref of [...op.sources, ...op.copies]) await verifyFile(root, ref, false);
+    for (const ref of op.sources) await verifyFile(root, ref, false);
+    for (const copy of op.copies) await verifyCopy(root, copy, op.appUid, false);
 }
 
 // publishFile reserves a UUID basename across both tables, including deleted

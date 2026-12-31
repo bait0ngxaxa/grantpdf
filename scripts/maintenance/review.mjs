@@ -6,7 +6,7 @@ import { buildPlan, planDigest, renderPlan } from "../diagnostics/repairPlan.mjs
 import { collectPlanEvidence, checksum } from "../diagnostics/repairSources.mjs";
 import { digest, metadata } from "../diagnostics/storage.mjs";
 import { snapshot, target, relative, usage } from "./database.mjs";
-import { check, hash, directories, verifyFile } from "./files.mjs";
+import { check, hash, directories, verifyFile, verifyCopy } from "./files.mjs";
 
 export function validate(manifest, expected, fresh) {
     check(manifest?.planDigest === expected && planDigest(manifest) === expected &&
@@ -43,7 +43,7 @@ async function inspect(reader, root, operation, manifest) {
     return result;
 }
 
-export async function review(reader, root, userId, manifest, expected, prior) {
+export async function review(reader, root, userId, manifest, expected, appUid, prior) {
     const rootId = await directories(root);
     const { database, state, plan, orphans } = await inspect(reader, root, prior, manifest);
     validate(manifest, expected, plan);
@@ -105,8 +105,8 @@ export async function review(reader, root, userId, manifest, expected, prior) {
     check(before === account.quota.recordedBytes && after === account.quota.proposedRecordedBytes &&
         (before !== after || corrections.length || copies.length));
     user.quota = after;
-    const binding = hash([database, rootId, userId, expected, pre, orphans, [...sources.values()]]);
-    const proposal = { userId, policy: plan.policy, digest: expected, binding, database, root: rootId,
+    const binding = hash([database, rootId, appUid, userId, expected, pre, orphans, [...sources.values()]]);
+    const proposal = { userId, appUid, policy: plan.policy, digest: expected, binding, database, root: rootId,
         before, after, pre, post: hash(state), orphans, corrections, copies, sources: [...sources.values()] };
     if (prior) {
         check(prior.binding === binding && prior.post === proposal.post && prior.copies.length === copies.length &&
@@ -125,5 +125,6 @@ export async function postcheck(reader, root, op) {
     check(plan.complete && account?.status === "NO_CHANGE" && account.quota.logicalBytes === op.after &&
         account.quota.recordedBytes === op.after &&
         account.references.every(r => r.action === "NO_CHANGE" && !plan.groups.some(g => g.pathSha256 === r.before.pathSha256)));
-    for (const file of [...op.sources, ...op.copies]) await verifyFile(root, file, true);
+    for (const file of op.sources) await verifyFile(root, file, true);
+    for (const copy of op.copies) await verifyCopy(root, copy, op.appUid, true);
 }

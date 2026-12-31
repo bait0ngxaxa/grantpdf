@@ -18,6 +18,16 @@ const flags = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const info = path => lstat(path, { bigint: true });
 export const journal = root => join(root, ".a2");
 
+export function runtimeUid(raw) {
+    check(raw !== undefined && raw !== "", "APP_UID_REQUIRED");
+    check(typeof raw === "string" && /^[1-9]\d{0,9}$/.test(raw) && Number(raw) < 4294967295, "INVALID_APP_UID");
+    check(process.platform === "linux", "UNSAFE_ROOT");
+    const real = process.getuid(), effective = process.geteuid();
+    check(real !== 0 && effective !== 0, "ROOT_REPAIR_FORBIDDEN");
+    check(real === Number(raw) && effective === real, "RUNTIME_UID_MISMATCH");
+    return real;
+}
+
 export async function directories(root) {
     check(process.platform === "linux" && root && resolve(root) === root && root !== "/" &&
         await realpath(root) === root, "UNSAFE_ROOT");
@@ -53,19 +63,58 @@ async function sync(path) {
 }
 
 export async function privateJson(path) {
+    return readJson(path);
+}
+
+async function readJson(path, prepared) {
     check(resolve(path) === path && await realpath(path) === path, "INVALID_PRIVATE_FILE");
     const file = await open(path, flags);
     try {
-        const s = await file.stat();
-        check(s.isFile() && s.nlink === 1 && s.uid === process.getuid() && !(s.mode & 63) &&
-            s.size <= 32 * 1024 * 1024, "INVALID_PRIVATE_FILE");
+        const s = await file.stat({ bigint: true });
+        check(s.isFile() && s.uid === BigInt(process.getuid()) && !(s.mode & 63n) &&
+            s.size <= 32n * 1024n * 1024n, "INVALID_PRIVATE_FILE");
+        if (prepared) check((s.mode & 0o7777n) === 0o600n, "INVALID_JOURNAL");
+        const paired = prepared && s.nlink === 2n;
+        if (paired) await checkPair(path, prepared, identity(s));
+        else check(s.nlink === 1n, "INVALID_PRIVATE_FILE");
         const raw = (await file.readFile("utf8")).trim();
         const data = JSON.parse(raw);
         // PR7 and the journal both emit compact JSON. Refuse duplicate object
         // keys, rounded numbers and alternative serializations at this boundary.
         check(JSON.stringify(data) === raw, "INVALID_PRIVATE_FILE");
-        return data;
+        return prepared ? { ...data, paired, inode: identity(s) } : data;
     } finally { await file.close(); }
+}
+
+const preparedName = path => path + ".prepared.tmp";
+
+async function checkPair(path, tmp, inode) {
+    for (const name of [path, tmp]) {
+        const s = await info(name);
+        check(s.isFile() && identity(s) === inode && s.nlink === 2n &&
+            s.uid === BigInt(process.getuid()) && (s.mode & 0o7777n) === 0o600n, "INVALID_JOURNAL");
+    }
+}
+
+export const journalVersion = 2;
+const phases = new Set(["PREPARED", "COPYING", "FILES_PUBLISHED", "DB_COMMITTING",
+    "DB_COMMITTED", "VERIFIED", "NEEDS_REVIEW"]);
+
+async function readOperation(path, id) {
+    try {
+        const { data, seal, paired, inode } = await readJson(path, preparedName(path));
+        check(data.id === id && seal === hash(data) && phases.has(data.phase) &&
+            (!paired || data.phase === "PREPARED") &&
+            data.policy === "A2_INDEPENDENT_COPIES" && Array.isArray(data.copies) &&
+            Array.isArray(data.sources) && Array.isArray(data.corrections) &&
+            (data.phase !== "VERIFIED" || (data.committed && data.completed)), "INVALID_JOURNAL");
+        check(data.version === journalVersion, "UNSUPPORTED_JOURNAL_VERSION");
+        check(data.appUid === process.getuid(), "RUNTIME_UID_MISMATCH");
+        return { data, paired, inode };
+    } catch (error) {
+        if (error instanceof Stop && error.message !== "INVALID_PRIVATE_FILE") throw error;
+        throw new Stop("INVALID_JOURNAL");
+    }
 }
 
 export async function operations(root) {
@@ -74,31 +123,62 @@ export async function operations(root) {
         if (name.endsWith(".tmp") || name.endsWith(".stage")) continue;
         const id = name.slice(0, -5);
         check(uuid.test(id) && name === id + ".json", "INVALID_JOURNAL");
-        const { data, seal } = await privateJson(join(journal(root), name));
-        check(data.id === id && seal === hash(data) && data.version === 1 &&
-            data.policy === "A2_INDEPENDENT_COPIES" && Array.isArray(data.copies) &&
-            Array.isArray(data.sources) && Array.isArray(data.corrections) &&
-            (data.phase !== "VERIFIED" || (data.committed && data.completed)), "INVALID_JOURNAL");
+        const { data } = await readOperation(join(journal(root), name), id);
         result.push(data);
     }
     return result;
 }
 
-export async function save(root, data, phase, create = false) {
-    data.phase = phase;
-    data.updated = new Date().toISOString();
-    const tmp = join(journal(root), randomUUID() + ".tmp");
-    const path = join(journal(root), data.id + ".json");
-    const file = await open(tmp, "wx", 0o600);
+// Called only under the root flock, after the operator has authorized this
+// operation. Readers can inspect a sealed two-name PREPARED without unlinking.
+export async function settleJournal(root, op) {
+    check(uuid.test(op.id), "INVALID_JOURNAL");
+    const dir = journal(root), path = join(dir, op.id + ".json");
+    const { data, paired, inode } = await readOperation(path, op.id);
+    check(hash(data) === hash(op), "INVALID_JOURNAL");
     try {
-        await file.writeFile(json({ data, seal: hash(data) }), "utf8");
-        await file.sync();
-    } finally { await file.close(); }
-    // The root flock serializes creators. Reserve an ID exclusively. A crash
-    // leaving an empty reservation blocks all starts until investigated.
-    if (create) await (await open(path, "wx", 0o600)).close();
-    await rename(tmp, path);
-    await sync(journal(root));
+        await sync(dir);
+        if (paired) {
+            const tmp = preparedName(path);
+            await checkPair(path, tmp, inode);
+            await unlink(tmp);
+            await sync(dir);
+        }
+    } catch (error) {
+        if (error instanceof Stop) throw error;
+        throw new Stop("JOURNAL_SAVE_FAILED");
+    }
+}
+
+export async function save(root, data, phase, create = false) {
+    check(uuid.test(data.id) && phases.has(phase) && (!create || phase === "PREPARED"), "INVALID_JOURNAL");
+    const dir = journal(root), path = join(dir, data.id + ".json");
+    const tmp = create ? preparedName(path) : join(dir, randomUUID() + ".tmp");
+    const next = { ...data, phase, updated: new Date().toISOString() };
+    try {
+        const file = await open(tmp, "wx", 0o600);
+        let inode;
+        try {
+            await file.writeFile(json({ data: next, seal: hash(next) }), "utf8");
+            await file.sync();
+            inode = identity(await file.stat({ bigint: true }));
+        } finally { await file.close(); }
+        const staged = await readOperation(tmp, data.id);
+        check(!staged.paired && staged.inode === inode && hash(staged.data) === hash(next), "INVALID_JOURNAL");
+        if (create) {
+            await link(tmp, path);
+            await settleJournal(root, next);
+        } else {
+            const current = await readOperation(path, data.id);
+            check(!current.paired && current.data.binding === data.binding, "INVALID_JOURNAL");
+            await rename(tmp, path);
+            await sync(dir);
+        }
+        Object.assign(data, { phase, updated: next.updated });
+    } catch (error) {
+        if (error instanceof Stop) throw error;
+        throw new Stop(error?.code === "EEXIST" ? "JOURNAL_COLLISION" : "JOURNAL_SAVE_FAILED");
+    }
 }
 
 export async function verifyFile(root, ref, deep) {
@@ -116,6 +196,28 @@ async function existing(path) {
     }
 }
 
+function privateCopy(s, appUid) {
+    check(s.isFile(), "UNSAFE_PUBLISHED_FILE_TYPE");
+    check(s.uid === BigInt(appUid), "UNSAFE_PUBLISHED_FILE_OWNER");
+    check((s.mode & 0o7777n) === 0o600n, "UNSAFE_PUBLISHED_FILE_MODE");
+}
+
+export async function verifyCopy(root, copy, appUid, deep) {
+    check(normalize(copy.path).path === copy.path && copy.path.startsWith("attachments/"));
+    const path = join(root, copy.path);
+    check(await realpath(path) === path, "UNSAFE_PUBLISHED_FILE_TYPE");
+    privateCopy(await info(path), appUid);
+    // Opening by the application's path tests directory traversal and read
+    // access under the validated UID, including inside the short transaction.
+    const file = await open(path, flags | constants.O_RDONLY);
+    try {
+        const s = await file.stat({ bigint: true });
+        privateCopy(s, appUid);
+        check(identity(s) === copy.identity && s.nlink === 1n);
+    } finally { await file.close(); }
+    await verifyFile(root, copy, deep);
+}
+
 export async function publish(root, op, copy) {
     check(await directories(root) === op.root, "WRONG_TARGET");
     const source = op.sources.find(s => s.path === copy.source);
@@ -126,6 +228,7 @@ export async function publish(root, op, copy) {
     const prior = await existing(dest);
     const temp = await existing(stage);
     if (prior) {
+        privateCopy(prior, op.appUid);
         check(prior.isFile() && identity(prior) === copy.identity && prior.nlink === (temp ? 2n : 1n),
             "DESTINATION_CONFLICT");
         if (temp) check(temp.isFile() && identity(temp) === copy.identity);
@@ -139,6 +242,7 @@ export async function publish(root, op, copy) {
         const file = await open(stage, temp ? flags | constants.O_RDWR : "wx+", 0o600);
         try {
             const stat = await file.stat({ bigint: true });
+            privateCopy(stat, op.appUid);
             check(stat.nlink === 1n && (!temp || identity(stat) === copy.identity));
             copy.identity = identity(stat);
             await sync(journal(root));
@@ -156,6 +260,7 @@ export async function publish(root, op, copy) {
             } finally { await input.close(); }
             await file.sync();
             const ready = await file.stat({ bigint: true });
+            privateCopy(ready, op.appUid);
             check(String(ready.size) === source.size && ready.nlink === 1n);
             const sha = createHash("sha256");
             for await (const chunk of file.createReadStream({ start: 0, autoClose: false })) sha.update(chunk);
@@ -176,7 +281,7 @@ export async function publish(root, op, copy) {
     const current = await metadata(root, copy.path);
     check(copy.identity !== source.identity);
     if (!copy.published) Object.assign(copy, { ctime: String(current.ctimeNs), mtime: String(current.mtimeNs) });
-    await verifyFile(root, copy, true);
+    await verifyCopy(root, copy, op.appUid, true);
     copy.published = true;
     await save(root, op, "COPYING");
 }

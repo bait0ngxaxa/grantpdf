@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fork, spawnSync } from "node:child_process";
@@ -16,10 +16,13 @@ function url(username: string, password?: string): string {
 }
 
 it.skipIf(process.platform !== "linux")("survives death during publication, rollback and lost acknowledgement", async () => {
+    const uid = process.getuid?.();
+    if (!uid) throw Error("Repair tests require an unprivileged Linux account");
     const root = await mkdtemp(join(tmpdir(), "repair-"));
     const db = new PrismaClient();
     const env = {
         ...process.env, STORAGE_REPAIR_ROOT: root,
+        STORAGE_REPAIR_APP_UID: String(uid),
         DIAGNOSTICS_DATABASE_URL: url("diagnostic_reader", process.env.TEST_READER_PASSWORD),
         STORAGE_REPAIR_DATABASE_URL: url("repair_writer", process.env.TEST_REPAIR_PASSWORD),
     };
@@ -41,6 +44,7 @@ it.skipIf(process.platform !== "linux")("survives death during publication, roll
             await db.userFile.create({ data: { id: 15 + i, userId: 6, projectId: 15,
                 storagePath, fileExtension: "pdf", originalFileName: "private.pdf" } });
         }
+        const originals = await Promise.all(paths.map(p => stat(join(root, p))));
         await db.attachmentFile.createMany({ data: paths.slice(0, 2).map((filePath, i) => ({
             id: i + 1, filePath, userFileId: 17, fileSize: sizes[i], fileName: "private.pdf", mimeType: "application/pdf",
         })) });
@@ -79,6 +83,12 @@ it.skipIf(process.platform !== "linux")("survives death during publication, roll
         const args = [...base, "--expected-binding=" + JSON.parse(verify.stdout).binding,
             "--confirm-user-id=6", "--backup-reference=test", "--confirm-restored-backup", "--confirm-maintenance-window"];
         const apply = [script, "--mode=apply", ...args];
+        env.STORAGE_REPAIR_APP_UID = String(uid + 1);
+        expect(run(...apply).stderr).toContain("RUNTIME_UID_MISMATCH");
+        env.STORAGE_REPAIR_APP_UID = String(uid);
+        await db.project.update({ where: { id: 15 }, data: { deletedAt: new Date() } });
+        expect(run(...apply).stderr).toContain("PROJECT_UNAVAILABLE");
+        await db.project.update({ where: { id: 15 }, data: { deletedAt: null } });
         const collision = join(root, "collision.cjs");
         await writeFile(collision, `
             const crypto = require("node:crypto"), uuid = crypto.randomUUID;
@@ -105,17 +115,36 @@ it.skipIf(process.platform !== "linux")("survives death during publication, roll
             const fs = require("node:fs/promises"), link = fs.link;
             fs.link = async (a,b) => {
                 await link(a,b);
+                if (b.endsWith(".json")) process.kill(process.pid, "SIGKILL");
+            };
+            require("node:module").syncBuiltinESMExports();
+        `);
+        expect(run("--require", kill, ...apply).signal).toBe("SIGKILL");
+        const [name] = await readdir(join(root, ".a2")).then(files => files.filter(f => f.endsWith(".json")));
+        const id = name.slice(0, -5);
+        const resume = [script, "--mode=resume", "--operation-id=" + id, ...args];
+        const status = [script, "--mode=status", "--policy=A2", "--user-id=6", "--operation-id=" + id];
+        expect(JSON.parse(run(...status).stdout)).toMatchObject({ recordedPhase: "PREPARED", readability: "NOT_CHECKED" });
+        expect(run(script, "--mode=verify", ...base).status).toBe(0);
+        env.STORAGE_REPAIR_APP_UID = String(uid + 1);
+        expect(run(...resume).stderr).toContain("RUNTIME_UID_MISMATCH");
+        env.STORAGE_REPAIR_APP_UID = String(uid);
+        expect((await stat(join(root, ".a2", name))).nlink).toBe(2);
+        expect(await readdir(join(root, "attachments"))).toHaveLength(2);
+        expect(await db.userFile.count({ where: { fileSize: 0 } })).toBe(78);
+        expect(await db.auditLog.count({ where: { requestId: id } })).toBe(0);
+        await writeFile(kill, `
+            const fs = require("node:fs/promises"), link = fs.link;
+            fs.link = async (a,b) => {
+                await link(a,b);
                 if (a.endsWith(".stage")) process.kill(process.pid, "SIGKILL");
             };
             require("node:module").syncBuiltinESMExports();
         `);
-        const killed = run("--require", kill, ...apply);
+        const killed = run("--require", kill, ...resume);
         expect(killed.signal, killed.stdout + killed.stderr).toBe("SIGKILL");
-        const [name] = await readdir(join(root, ".a2")).then(files => files.filter(f => f.endsWith(".json")));
-        const id = name.slice(0, -5);
-        const resume = [script, "--mode=resume", "--operation-id=" + id, ...args];
+        expect((await stat(join(root, ".a2", name))).nlink).toBe(1);
         expect(run(...apply).stderr).toContain("UNRESOLVED_OPERATION");
-        const status = [script, "--mode=status", "--policy=A2", "--user-id=6", "--operation-id=" + id];
         expect(run(...status).stdout).toContain("NOT_OBSERVED");
         // A session lock timeout cannot authorize a retry or a second publication.
         const timeout = join(root, "timeout.cjs");
@@ -232,9 +261,17 @@ it.skipIf(process.platform !== "linux")("survives death during publication, roll
         expect((await db.user.findUniqueOrThrow({ where: { id: 6 } })).storageUsedBytes).toBe(BigInt(569750));
         expect((await db.user.findUniqueOrThrow({ where: { id: 7 } })).storageUsedBytes).toBe(BigInt(0));
         expect(await readdir(join(root, "attachments"))).toHaveLength(4);
+        for (const [i, p] of paths.entries()) {
+            const current = await stat(join(root, p));
+            expect([current.uid, current.mode, current.ino]).toEqual([originals[i].uid, originals[i].mode, originals[i].ino]);
+            expect((await readFile(join(root, p))).equals(Buffer.alloc(sizes[i], i + 1))).toBe(true);
+        }
         for (const a of await db.attachmentFile.findMany()) {
             const file = join(root, a.filePath.slice(8)), source = join(root, paths[a.id - 1]);
             expect(a.userFileId).toBe(17);
+            expect(a).toMatchObject({ fileName: "private.pdf", mimeType: "application/pdf", fileSize: sizes[a.id - 1] });
+            const published = await stat(file);
+            expect([published.uid, published.mode & 0o7777, published.nlink]).toEqual([uid, 0o600, 1]);
             expect((await stat(file)).ino).not.toBe((await stat(source)).ino);
             expect((await readFile(file)).equals(await readFile(source))).toBe(true);
         }
@@ -273,6 +310,53 @@ it.skipIf(process.platform !== "linux")("survives death during publication, roll
         await db.user.update({ where: { id: 7 }, data: { storageUsedBytes: 3 } });
         expect(run(...recover).stdout).toContain("ALREADY_APPLIED");
         expect(await db.auditLog.count({ where: { requestId: secondId } })).toBe(1);
+
+        const attachment = await db.attachmentFile.findUniqueOrThrow({ where: { id: 1 } });
+        const destination = join(root, attachment.filePath.slice(8));
+        await chmod(destination, 0o000);
+        const denied = run(...resume);
+        expect(denied.status).toBe(4);
+        expect(denied.stdout).toContain("COMMITTED_UNVERIFIED");
+        expect(await db.auditLog.count({ where: { requestId: id } })).toBe(1);
+        await chmod(destination, 0o600);
+
+        // A separate shared pair loses runtime read permission after commit.
+        await db.project.create({ data: { id: 16, userId: 7, name: "access" } });
+        await writeFile(join(root, "documents/access"), "copy");
+        await db.userFile.create({ data: { userId: 7, projectId: 16, storagePath: "documents/access",
+            originalFileName: "access", fileExtension: "pdf", attachmentFiles: { create: {
+                fileName: "access", filePath: "documents/access", fileSize: 4, mimeType: "application/pdf",
+            } } } });
+        const last = run("scripts/diagnostics/storage-repair-plan.mjs", "--policy=A2", "--output=manifest",
+            "--storage-root=" + root);
+        await writeFile(manifest + ".access", last.stdout, { mode: 0o600 });
+        const access = ["--policy=A2", "--user-id=7", "--manifest=" + manifest + ".access",
+            "--expected-plan-digest=" + JSON.parse(last.stdout).planDigest];
+        const review = run(script, "--mode=verify", ...access);
+        expect(review.status, review.stderr).toBe(0);
+        await writeFile(kill, `
+            const fs = require("node:fs/promises"), rename = fs.rename;
+            fs.rename = async (a,b) => {
+                await rename(a,b);
+                const {data} = JSON.parse(await fs.readFile(b));
+                if (data.phase === "DB_COMMITTED") {
+                    await fs.chmod(__dirname + "/" + data.copies[0].path, 0);
+                    console.error("access revoked");
+                }
+            };
+            require("node:module").syncBuiltinESMExports();
+        `);
+        const blocked = run("--require", kill, script, "--mode=apply", ...access,
+            "--expected-binding=" + JSON.parse(review.stdout).binding, "--confirm-user-id=7",
+            "--backup-reference=test", "--confirm-restored-backup", "--confirm-maintenance-window");
+        expect(blocked.stderr, blocked.stdout).toContain("access revoked");
+        expect(blocked.status).toBe(4);
+        expect(JSON.parse(blocked.stdout)).toMatchObject({ failure: "COMMITTED_UNVERIFIED", phase: "NEEDS_REVIEW" });
+        expect((await db.user.findUniqueOrThrow({ where: { id: 7 } })).storageUsedBytes).toBe(BigInt(11));
+        expect(await db.auditLog.count({ where: { requestId: JSON.parse(blocked.stdout).operationId } })).toBe(1);
+        expect(await readdir(join(root, "attachments"))).toHaveLength(5);
+        expect(await readFile(join(root, "documents/access"), "utf8")).toBe("copy");
+
     } finally {
         await db.user.deleteMany();
         await db.$disconnect();

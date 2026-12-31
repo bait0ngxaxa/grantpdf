@@ -7,7 +7,9 @@ import { randomUUID } from "node:crypto";
 import { it, expect, beforeEach, afterEach, describe, vi } from "vitest";
 import * as disk from "node:fs/promises";
 import { metadata, digest } from "../scripts/diagnostics/storage.mjs";
-import { directories, publish, operations, save, exclusive } from "../scripts/maintenance/files.mjs";
+import { directories, publish, operations, save, exclusive, verifyCopy, privateJson,
+    journalVersion, runtimeUid } from "../scripts/maintenance/files.mjs";
+import { execute } from "../scripts/maintenance/storage-repair.mjs";
 
 vi.mock("node:fs/promises", async importOriginal => ({ ...await importOriginal() }));
 
@@ -25,7 +27,8 @@ describe.skipIf(process.platform !== "linux")("Linux publication", () => {
         const expected = { sha: digest("original"), size: "8" };
         copy = { token, source: path, path: "attachments/repair_" + token, ...expected };
         dest = join(root, copy.path);
-        op = { id: randomUUID(), version: 1, root: await directories(root), copies: [copy], sources: [{ ...expected, path,
+        op = { id: randomUUID(), version: journalVersion, policy: "A2_INDEPENDENT_COPIES",
+            corrections: [], appUid: process.getuid(), root: await directories(root), copies: [copy], sources: [{ ...expected, path,
             identity: stat.identity, ctime: String(stat.ctimeNs), mtime: String(stat.mtimeNs) }] };
         await save(root, op, "PREPARED", true);
     });
@@ -39,6 +42,59 @@ describe.skipIf(process.platform !== "linux")("Linux publication", () => {
             await expect(exclusive(root, () => true)).rejects.toThrow("BUSY");
         });
         expect(await exclusive(root, () => true)).toBe(true);
+    });
+
+    it("requires canonical non-root runtime credentials before handling a write", async () => {
+        const uid = String(process.getuid());
+        expect(runtimeUid(uid)).toBe(Number(uid));
+        for (const invalid of ["0", "-1", "001", "1.5", " 1", "1e2", "+1", "4294967295", "4294967296"])
+            expect(() => runtimeUid(invalid)).toThrow("INVALID_APP_UID");
+        const before = await readdir(join(root, ".a2"));
+        for (const mode of ["apply", "resume"]) {
+            const args = ["--mode=" + mode, "--policy=A2", "--user-id=6", "--confirm-user-id=6",
+                "--manifest=/private/test", "--expected-plan-digest=" + "a".repeat(64),
+                "--expected-binding=" + "b".repeat(64), "--backup-reference=test", "--confirm-restored-backup",
+                "--confirm-maintenance-window"];
+            if (mode === "resume") args.push("--operation-id=" + op.id);
+            const env = { STORAGE_REPAIR_ROOT: root, STORAGE_REPAIR_APP_UID: uid };
+            await expect(execute(args, {})).rejects.toThrow("APP_UID_REQUIRED");
+            for (const [real, effective, code] of [[0, 0, "ROOT_REPAIR_FORBIDDEN"],
+                [Number(uid), 0, "ROOT_REPAIR_FORBIDDEN"], [0, Number(uid), "ROOT_REPAIR_FORBIDDEN"],
+                [Number(uid), Number(uid) + 1, "RUNTIME_UID_MISMATCH"]]) {
+                vi.spyOn(process, "getuid").mockReturnValue(real);
+                vi.spyOn(process, "geteuid").mockReturnValue(effective);
+                await expect(execute(args, env)).rejects.toThrow(code);
+                vi.restoreAllMocks();
+            }
+        }
+        expect(await readdir(join(root, ".a2"))).toEqual(before);
+        expect(await readdir(join(root, "attachments"))).toEqual([]);
+    });
+
+    it("checks the actual destination owner, mode and traversal privileges", async () => {
+        const original = await disk.stat(src);
+        await publish(root, op, copy);
+        const current = await disk.stat(dest);
+        expect([current.uid, current.mode & 0o7777, current.nlink]).toEqual([op.appUid, 0o600, 1]);
+        expect(await readFile(dest, "utf8")).toBe("original");
+        expect((await disk.stat(src)).mode).toBe(original.mode);
+        await expect(verifyCopy(root, copy, op.appUid + 1, false)).rejects.toThrow("UNSAFE_PUBLISHED_FILE_OWNER");
+        await disk.chmod(join(root, "attachments"), 0o600);
+        try { await expect(verifyCopy(root, copy, op.appUid, true)).rejects.toThrow(); }
+        finally { await disk.chmod(join(root, "attachments"), 0o700); }
+        await disk.chmod(dest, 0o644);
+        await expect(verifyCopy(root, copy, op.appUid, false)).rejects.toThrow("UNSAFE_PUBLISHED_FILE_MODE");
+        await expect(publish(root, op, copy)).rejects.toThrow("UNSAFE_PUBLISHED_FILE_MODE");
+    });
+
+    it("refuses broad or hard-linked private input", async () => {
+        const input = join(root, "manifest");
+        await writeFile(input, "{}");
+        await disk.chmod(input, 0o644);
+        await expect(privateJson(input)).rejects.toThrow("INVALID_PRIVATE_FILE");
+        await disk.chmod(input, 0o600);
+        await link(input, input + ".prepared.tmp");
+        await expect(privateJson(input)).rejects.toThrow("INVALID_PRIVATE_FILE");
     });
 
     it("fails closed on corrupt journals and unsafe roots", async () => {
