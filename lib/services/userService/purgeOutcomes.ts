@@ -5,7 +5,6 @@ export const USER_PURGE_OUTCOME = {
     PURGED: "purged",
     WAITING_FOR_FILES: "waiting_for_files",
     BLOCKED_BY_SHARED_PROJECT: "blocked_by_shared_project",
-    BLOCKED_BY_QUOTA: "blocked_by_quota",
     BLOCKED_BY_STORAGE_INTEGRITY: "blocked_by_storage_integrity",
     BLOCKED_BY_SAFETY_LIMIT: "blocked_by_safety_limit",
     NO_LONGER_ELIGIBLE: "no_longer_eligible",
@@ -21,7 +20,6 @@ export interface UserPurgeCounts {
     purged: number;
     waitingForFiles: number;
     blockedBySharedProjects: number;
-    blockedByQuota: number;
     blockedByStorageIntegrity: number;
     blockedBySafetyLimit: number;
     noLongerEligible: number;
@@ -49,7 +47,6 @@ export interface UserPurgeResult extends UserPurgeCounts {
 
 const {
     BLOCKED_BY_SHARED_PROJECT: SHARED,
-    BLOCKED_BY_QUOTA: QUOTA,
     BLOCKED_BY_STORAGE_INTEGRITY: INTEGRITY,
     BLOCKED_BY_SAFETY_LIMIT: LIMIT,
     NO_LONGER_ELIGIBLE,
@@ -66,10 +63,8 @@ export const OUTCOME_BY_REASON: Readonly<
     PURGE_RELATIONSHIP_OR_STATE: SHARED,
     USER_STATE_OR_RELATIONSHIP: SHARED,
     FILE_REFERENCED_BY_REPORT: SHARED,
-    UNSAFE_QUOTA_RELEASE: QUOTA,
-    STORAGE_QUOTA_RELEASE_FAILED: QUOTA,
-    AMBIGUOUS_FILE_SIZE: QUOTA,
-    INVALID_ATTACHMENT_SIZE: QUOTA,
+    AMBIGUOUS_FILE_SIZE: INTEGRITY,
+    INVALID_ATTACHMENT_SIZE: INTEGRITY,
     PURGE_LIMIT: LIMIT,
     ATTACHMENT_LIMIT: LIMIT,
     REFERENCE_SCAN_LIMIT: LIMIT,
@@ -94,7 +89,6 @@ export const COUNTER_BY_OUTCOME: Readonly<
     purged: "purged",
     waiting_for_files: "waitingForFiles",
     blocked_by_shared_project: "blockedBySharedProjects",
-    blocked_by_quota: "blockedByQuota",
     blocked_by_storage_integrity: "blockedByStorageIntegrity",
     blocked_by_safety_limit: "blockedBySafetyLimit",
     no_longer_eligible: "noLongerEligible",
@@ -114,7 +108,6 @@ export function emptyPurgeCounts(): UserPurgeCounts {
         purged: 0,
         waitingForFiles: 0,
         blockedBySharedProjects: 0,
-        blockedByQuota: 0,
         blockedByStorageIntegrity: 0,
         blockedBySafetyLimit: 0,
         noLongerEligible: 0,

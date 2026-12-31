@@ -182,7 +182,7 @@ describe("file deletion reconciliation", () => {
         expect(mockedMarkFileDeleted).toHaveBeenCalledWith(13, 9, new Date("2026-07-20T01:00:00.000Z"));
     });
 
-    it("retries later when quota or final database transition fails", async () => {
+    it("retries later when the final database transition fails", async () => {
         mockedFindMany.mockResolvedValue([
             {
                 id: 14,
@@ -193,7 +193,7 @@ describe("file deletion reconciliation", () => {
             },
         ] as never);
         mockedMarkFileDeleted.mockRejectedValueOnce(
-            new Error("STORAGE_QUOTA_RELEASE_FAILED"),
+            new Error("FINAL_STATE_CHANGED"),
         );
 
         const result = await reconcileDeletingFiles({

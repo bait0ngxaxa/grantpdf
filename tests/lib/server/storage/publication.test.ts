@@ -30,7 +30,7 @@ beforeEach(async () => {
     root = await fs.mkdtemp(join(tmpdir(), "grant-publish-"));
     temp = join(root, "stage");
     final = join(root, "final");
-    source = await stageFile(temp, handle => handle.writeFile("new"));
+    source = await stageFile(temp, 3, handle => handle.writeFile("new"));
 });
 afterEach(async () => {
     vi.restoreAllMocks();
@@ -51,6 +51,7 @@ it("never accepts an unresolved second link", async () => {
 });
 
 it.each(["normal", "busy", "lost-ack"])("publishes a single verified link on %s", async mode => {
+    const capacity = vi.spyOn(fs, "statfs");
     const spy = vi.spyOn(fs, "unlink");
     if (mode === "busy") spy.mockRejectedValueOnce(Object.assign(Error(), { code: "EBUSY" }));
     if (mode === "lost-ack") spy.mockImplementationOnce(async name => { await unlink(name); throw io(); });
@@ -62,11 +63,12 @@ it.each(["normal", "busy", "lost-ack"])("publishes a single verified link on %s"
         nlink: BigInt(1), dev: source.dev, ino: source.ino,
     });
     await inspectPath(final, false, BigInt(3));
+    expect(capacity).not.toHaveBeenCalled();
 });
 
 it("protects a pre-existing temporary file and destination", async () => {
     await fs.writeFile(final, "original");
-    await expect(stageFile(temp, async h => h.writeFile("replacement"))).rejects.toMatchObject({ code: "EEXIST" });
+    await expect(stageFile(temp, 11, async h => h.writeFile("replacement"))).rejects.toMatchObject({ code: "EEXIST" });
     await expect(publishFile(source, final)).rejects.toMatchObject({ code: "EEXIST" });
     expect(await fs.readFile(final, "utf8")).toBe("original");
     expect(await fs.readFile(temp, "utf8")).toBe("new");
@@ -74,12 +76,14 @@ it("protects a pre-existing temporary file and destination", async () => {
 
 it("cleans partial writes and close failures only on owned handles", async () => {
     for (const phase of ["ENOSPC", "close"]) {
-        await expect(stageFile(final, async handle => {
+        const result = stageFile(final, 7, async handle => {
             await handle.writeFile("partial");
             if (phase === "ENOSPC") throw Object.assign(Error(phase), { code: phase });
             const close = handle.close.bind(handle);
             vi.spyOn(handle, "close").mockImplementationOnce(async () => { await close(); throw Error(phase); });
-        })).rejects.toThrow(phase);
+        });
+        if (phase === "ENOSPC") await expect(result).rejects.toMatchObject({ status: 507, code: "STORAGE_CAPACITY_INSUFFICIENT" });
+        else await expect(result).rejects.toThrow(phase);
         expect(await fs.readdir(root)).toEqual(["stage"]);
     }
 });
@@ -134,8 +138,10 @@ it("removes only uncommitted documents and publishes deletable files", async () 
     })).rejects.toThrow("rollback");
     expect(await fs.readdir(join(root, "documents"))).toEqual([]);
     const saved = await saveDocumentToStorage(Buffer.from("new"), "x", "pdf", async () => 1);
+    const capacity = vi.spyOn(fs, "statfs").mockRejectedValue(io());
     await inspectPath(saved.filePath, false, BigInt(3));
     await removeStoredFilePaths({ storagePath: saved.relativeStoragePath, attachmentFiles: [] });
+    expect(capacity).not.toHaveBeenCalled();
     expect(await fs.readdir(join(root, "documents"))).toEqual([]);
     expect(await fs.readdir(join(root, "tmp"))).toEqual([]);
 });

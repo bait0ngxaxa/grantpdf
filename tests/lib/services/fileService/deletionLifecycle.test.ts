@@ -38,7 +38,6 @@ const mockedInvalidateDashboardStats = vi.mocked(invalidateDashboardStats);
 
 describe("file deletion lifecycle", () => {
 
-    const aggregate = vi.fn();
     const file = {
         id: 11, userId: 7, projectId: null, projectReports: [], fileSize: BigInt(0),
         attachmentFiles: [], storagePath: "documents/a", deletionStatus: "active", deletionAttempts: 0,
@@ -51,7 +50,7 @@ describe("file deletion lifecycle", () => {
         if (!sql.join("?").includes("deleted_at <= purge_after")) return [{ id: 7 }];
         const { status = "deleted", deletedAt, purgeAfter } = lifecycle();
         return [{
-            status, purgeAfter, storageUsedBytes: BigInt(0), fractional: 0,
+            status, purgeAfter, fractional: 0,
             unscheduled: Number(deletedAt === null && purgeAfter === null),
             ordered: Number(deletedAt !== null && purgeAfter !== null && deletedAt <= purgeAfter),
             due: Number(deletedAt !== null && purgeAfter !== null && purgeAfter <= now),
@@ -61,15 +60,13 @@ describe("file deletion lifecycle", () => {
         $queryRaw: vi.fn(queryRaw),
         userFile: {
             findFirst: mockedFindFirst, updateMany: mockedUpdateMany,
-            findMany: vi.fn(), aggregate,
+            findMany: vi.fn(),
         },
         attachmentFile: {
             findMany: vi.fn().mockResolvedValue([]),
-            aggregate: vi.fn().mockResolvedValue({ _sum: { fileSize: null }, _min: { fileSize: null } }),
         },
         user: {
             updateMany: mockedUserUpdateMany, findFirst: vi.fn().mockResolvedValue({ id: 7 }),
-            findUniqueOrThrow: vi.fn().mockResolvedValue({ storageUsedBytes: BigInt(0) }),
         },
     };
 
@@ -77,7 +74,6 @@ describe("file deletion lifecycle", () => {
         vi.clearAllMocks();
         lifecycle.mockReset().mockReturnValue({ status: "active", deletedAt: null, purgeAfter: null });
         mockedTransaction.mockImplementation(async callback => callback(tx as never));
-        aggregate.mockResolvedValue({ _sum: { fileSize: BigInt(0) } });
         mockedUpdateMany.mockResolvedValue({ count: 1 });
         mockedUserUpdateMany.mockResolvedValue({ count: 1 });
         mockedFindFirst.mockResolvedValue(file as never);
@@ -164,7 +160,7 @@ describe("file deletion lifecycle", () => {
         expect(mockedUpdateMany).not.toHaveBeenCalled();
     });
 
-    it("finalizes without decrement for uncharged primary and invalidates stats", async () => {
+    it("finalizes an empty primary and invalidates stats", async () => {
         const now = new Date("2031-02-01Z");
         await expect(markFileDeleted(11, 7, now)).resolves.toBe(true);
         expect(mockedUpdateMany).toHaveBeenCalledWith({
@@ -180,22 +176,16 @@ describe("file deletion lifecycle", () => {
         expect(mockedInvalidateDashboardStats).toHaveBeenCalledWith([7]);
     });
 
-    it("decrements exactly once including independent attachments", async () => {
+    it("finalizes without changing the legacy balance including independent attachments", async () => {
         mockedFindFirst.mockResolvedValue({ ...file, fileSize: BigInt(128), attachmentFiles: [{ fileSize: 32 }, { fileSize: 64 }] } as never);
         await markFileDeleted(11, 7);
-        expect(mockedUserUpdateMany).toHaveBeenCalledWith({
-            where: { id: 7, storageUsedBytes: { gte: BigInt(224) } },
-            data: { storageUsedBytes: { decrement: BigInt(224) } },
-        });
+        expect(mockedUserUpdateMany).not.toHaveBeenCalled();
     });
 
-    it("aborts on either lost finalization guard", async () => {
+    it("aborts on lost finalization guard", async () => {
         mockedUpdateMany.mockResolvedValueOnce({ count: 0 });
         await expect(markFileDeleted(11, 7)).rejects.toThrow("FINAL_STATE_CHANGED");
         expect(mockedUserUpdateMany).not.toHaveBeenCalled();
-        mockedFindFirst.mockResolvedValue({ ...file, fileSize: BigInt(1) } as never);
-        mockedUserUpdateMany.mockResolvedValueOnce({ count: 0 });
-        await expect(markFileDeleted(11, 7)).rejects.toThrow("STORAGE_QUOTA_RELEASE_FAILED");
     });
 
     it("loads active and deleting records for idempotent retries", async () => {

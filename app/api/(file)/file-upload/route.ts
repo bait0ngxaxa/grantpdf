@@ -1,5 +1,5 @@
 import { publishFile } from "@/lib/server/storage/publish";
-import { StorageCommitUnknown, lockFileAccess, persistStorage } from "@/lib/services/filePersistence";
+import { StorageCommitUnknown, fileSizeBytes, lockFileAccess, persistStorage } from "@/lib/services/filePersistence";
 import { type NextRequest, NextResponse } from "next/server";
 import { getFileResourceUrls } from "@/lib/domain/files";
 import { isGuardError, requireUserSession } from "@/lib/server/auth/guards";
@@ -20,7 +20,6 @@ import {
     IDEMPOTENCY_CODES,
     IDEMPOTENCY_MESSAGES,
     RATE_LIMIT,
-    STORAGE_QUOTA,
     getMaxUploadSizeBytesByFileName,
     getMaxUploadSizeMbByFileName,
     type IdempotencyCode,
@@ -38,7 +37,6 @@ import {
     validationErrorResponse,
     withIdempotencyOutcome,
 } from "@/lib/api/responses";
-import { publicApiError } from "@/lib/shared/http/apiError";
 import { buildProjectAccessWhere } from "@/lib/services/projectService";
 import {
     failUploadIdempotency,
@@ -53,7 +51,6 @@ import {
 import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
 import { notifyProjectDocumentUploaded } from "@/lib/services/notificationEventService";
 import { createDocumentRequestHash } from "@/lib/services/documentRequestFingerprint";
-import { reserveStorageQuota } from "@/lib/services/storageQuotaService";
 
 const generateUniqueFilename = (originalName: string): string => {
     const lastDotIndex = originalName.lastIndexOf(".");
@@ -237,21 +234,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         staged = null;
         const transactionResult = await persistStorage(async (tx) => {
             await lockFileAccess(tx, guard.userId, projectId);
-            const hasStorageQuota = await reserveStorageQuota(
-                guard.userId,
-                fileSize,
-                tx,
-            );
-            if (!hasStorageQuota) {
-                throw publicApiError(507, STORAGE_QUOTA.EXCEEDED_MESSAGE);
-            }
 
             const createdFile = await tx.userFile.create({
                 data: {
                     originalFileName: file.name,
                     storagePath: relativeStoragePath,
                     fileExtension,
-                    fileSize: BigInt(fileSize),
+                    fileSize: fileSizeBytes(fileSize),
                     userId: guard.userId,
                     projectId,
                 },

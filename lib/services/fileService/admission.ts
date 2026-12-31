@@ -4,7 +4,6 @@ import { prisma } from "@/lib/server/db";
 import { FILE_DELETION_STATUS as State, USER_LIFECYCLE_STATUS as User } from "@/lib/shared/constants";
 import { invalidateDashboardStats } from "../dashboardStatsCache";
 import { lockFileAccess } from "../filePersistence";
-import { releaseStorageQuota } from "../storageQuotaService";
 import { readAccountLifecycle } from "../userService/accountLifecycle";
 import { assertPurgeDue, buildNoSharedProjectDataWhere } from "../userService/purgeBlockers";
 import { assertExclusivePaths, canonicalPath, inspectPath } from "./deletionStorage";
@@ -18,20 +17,17 @@ const select = {
 } as const;
 type Candidate = Prisma.UserFileGetPayload<{ select: typeof select }>;
 
-function charge(file: Candidate): bigint {
+function validateSizes(file: Candidate): void {
     if (file.attachmentFiles.length > 100) throw new DeletionBlocked("ATTACHMENT_LIMIT");
     if (typeof file.fileSize !== "bigint" || file.fileSize < BigInt(0) ||
         (file.fileSize === BigInt(0) && file.attachmentFiles.length)) {
         throw new DeletionBlocked("AMBIGUOUS_FILE_SIZE");
     }
-    let bytes = file.fileSize;
     for (const attachment of file.attachmentFiles) {
         if (!Number.isSafeInteger(attachment.fileSize) || attachment.fileSize < 0) {
             throw new DeletionBlocked("INVALID_ATTACHMENT_SIZE");
         }
-        bytes += BigInt(attachment.fileSize);
     }
-    return bytes;
 }
 
 // First statement in each deletion transaction. Writers also lock this row.
@@ -42,7 +38,7 @@ export async function lockStorageUser(tx: Prisma.TransactionClient, userId: numb
 }
 
 async function validate(
-    tx: Prisma.TransactionClient, userId: number, files: Candidate[],
+    tx: Prisma.TransactionClient, files: Candidate[],
 ): Promise<void> {
     if (files.some(f => f.deletionStatus !== State.ACTIVE && f.deletionStatus !== State.DELETING)) {
         throw new DeletionBlocked("UNKNOWN_STATE");
@@ -54,7 +50,7 @@ async function validate(
         if (retry && !admitted(file.deletionLastError)) {
             throw new DeletionBlocked("UNVERIFIED_ADMISSION");
         }
-        charge(file);
+        validateSizes(file);
         const entries = [
             { raw: file.storagePath, size: file.fileSize },
             ...file.attachmentFiles.map(a => ({ raw: a.filePath, size: BigInt(a.fileSize) })),
@@ -67,22 +63,11 @@ async function validate(
         }
     }
     await assertExclusivePaths(tx, new Set(paths.keys()));
-    const where = { userId, deletionStatus: { not: State.DELETED } };
-    const primary = await tx.userFile.aggregate({ where, _sum: { fileSize: true } });
-    const attachments = await tx.attachmentFile.aggregate({
-        where: { userFile: where }, _sum: { fileSize: true }, _min: { fileSize: true },
-    });
-    const account = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: { storageUsedBytes: true } });
-    const bytes = attachments._sum.fileSize ?? 0;
-    if (!Number.isSafeInteger(bytes) || (attachments._min.fileSize ?? 0) < 0 ||
-        (primary._sum.fileSize ?? BigInt(0)) + BigInt(bytes) !== account.storageUsedBytes) {
-        throw new DeletionBlocked("UNSAFE_QUOTA_RELEASE");
-    }
     for (const [full, { retry, size }] of paths) await inspectPath(full, retry, size);
 }
 
 async function admit(tx: Prisma.TransactionClient, userId: number, files: Candidate[]): Promise<number> {
-    await validate(tx, userId, files);
+    await validate(tx, files);
     const ids = files.filter(f => f.deletionStatus === State.ACTIVE).map(f => f.id);
     if (!ids.length) return 0;
     const result = await tx.userFile.updateMany({
@@ -138,7 +123,7 @@ async function isScheduledAfter(tx: Prisma.TransactionClient, file: Candidate, n
     return Boolean(row?.later);
 }
 
-// Runs under the quota owner's lock. Deferral is a guarded scheduling change,
+// Runs under the uploader's lock. Deferral is a guarded scheduling change,
 // never a failed attempt or an authorization to skip the next validation.
 async function lifecycleAllowsDeletion(
     tx: Prisma.TransactionClient, file: Candidate, clock?: DeletionClock,
@@ -184,7 +169,7 @@ export async function loadAdmittedFile(id: number, userId: number, clock?: Delet
         await lockDeletion(tx, userId, id);
         const file = await tx.userFile.findFirst({ where: { id, userId, deletionStatus: State.DELETING }, select });
         if (!file || !(await lifecycleAllowsDeletion(tx, file, clock))) return null;
-        await validate(tx, userId, [file]);
+        await validate(tx, [file]);
         return file;
     });
 }
@@ -199,7 +184,7 @@ export async function markFileDeleted(id: number, userId: number, clock?: Deleti
         const now = deletionTime(clock);
         const allowed = await lifecycleAllowsDeletion(tx, file, now);
         if (!allowed) return allowed;
-        const reservedBytes = charge(file);
+        validateSizes(file);
         const result = await tx.userFile.updateMany({
             where: {
                 ...where, projectReports: { none: {} }, deletionAttempts: file.deletionAttempts,
@@ -208,8 +193,6 @@ export async function markFileDeleted(id: number, userId: number, clock?: Deleti
             data: { deletionStatus: State.DELETED, deletionNextAttemptAt: null, deletionLastError: null },
         });
         if (result.count !== 1) throw new DeletionBlocked("FINAL_STATE_CHANGED");
-        // A genuinely empty file never reserved anything, so there is nothing to release.
-        if (reservedBytes > BigInt(0)) await releaseStorageQuota(userId, reservedBytes, tx);
         return true;
     });
     if (deleted) await invalidateDashboardStats([userId]).catch(() => console.error("FILE_CACHE_FAILED", { userId }));

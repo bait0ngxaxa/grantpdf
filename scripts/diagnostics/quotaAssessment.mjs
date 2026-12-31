@@ -1,3 +1,6 @@
+// Historical simulations only. Runtime storage has no account limit.
+export const LEGACY_QUOTA_BYTES = 1073741824n;
+
 /**
  * Explains one uploader's quota without proposing a replacement value. The
  * first matching classification wins. Positive evidence of ambiguity precedes

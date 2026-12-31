@@ -7,7 +7,6 @@ import PizZip from "pizzip";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { prisma } from "@/lib/server/db";
 import { getCurrentBuddhistYear } from "@/lib/document/handlers/contractNumber";
-import { STORAGE_QUOTA } from "@/lib/shared/constants";
 import { createDocumentRequestHash } from "@/lib/services/documentRequestFingerprint";
 import { PUT } from "@/app/api/(user)/projects/[id]/route";
 import { POST as createProjectRoute } from "@/app/api/(user)/projects/route";
@@ -388,7 +387,6 @@ it("requires an active program for new projects but keeps existing projects usab
 
 const failures: Record<string, () => void | Promise<unknown>> = {
     workbook: () => { vi.spyOn(workbookWriter, "writeBuffer").mockRejectedValue(new Error("WRITE_FAILED")); },
-    quota: () => prisma.user.update({ where: { id: owner }, data: { storageUsedBytes: STORAGE_QUOTA.MAX_BYTES } }),
     completion: () => beforePersistence(() => prisma.documentIdempotency.updateMany({ where: { userId: owner }, data: { leaseToken: "stolen" } })),
 };
 it.each(Object.keys(failures).flatMap((kind) => ["new", "archived", "existing"].map((origin) => [kind, origin])))(
@@ -611,7 +609,8 @@ it("replays the original contract after the Bangkok year changes", async () => {
     }
 });
 
-it("replays an approval without copying or charging its attachments again", async () => {
+it("replays an approval without duplicating attachments or changing historical usage", async () => {
+    await prisma.user.update({ where: { id: owner }, data: { storageUsedBytes: 1073741825 } });
     const { id: projectId } = await project("โครงการเอ");
     await mkdir(join(root, "attachments"), { recursive: true });
     const attachmentIds: number[] = [];
@@ -636,6 +635,7 @@ it("replays an approval without copying or charging its attachments again", asyn
     expect((await generate("approval", fields, key)).status).toBe(503);
     const before = [await state(), await copies()];
     expect(before[1]).toEqual([2, 4]);
+    expect((await prisma.user.findUniqueOrThrow({ where: { id: owner } })).storageUsedBytes).toBe(big("1073741825"));
     expect((await generate("approval", fields, key)).headers.get("Idempotent-Replayed")).toBe("true");
     expect([await state(), await copies()]).toEqual(before);
     expect(await prisma.userFile.count({ where: { id: { in: attachmentIds }, deletionStatus: "active" } })).toBe(2);

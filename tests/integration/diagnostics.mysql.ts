@@ -335,7 +335,8 @@ it("distinguishes individual and aggregate release risks with exact per-file sum
         }
     }
     const result = inspect(["--sample-limit=100"]).D09;
-    expect(result.severity).toBe("HIGH");
+    expect(result.severity).toBe("LOW");
+    expect(result.metrics.accountingStatus).toBe("RETIRED_INFORMATIONAL_ONLY");
     for (const [
         index,
         [recorded, active, , deleting, largestRelease, reasons],

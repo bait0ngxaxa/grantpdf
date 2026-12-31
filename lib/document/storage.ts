@@ -81,7 +81,7 @@ async function writeDocumentToStorage(
     paths: DocumentStoragePaths,
     tx?: Prisma.TransactionClient,
 ): Promise<OwnedFile> {
-    const staged = await stageFile(paths.tempFilePath, handle => handle.writeFile(outputBuffer));
+    const staged = await stageFile(paths.tempFilePath, outputBuffer.byteLength, handle => handle.writeFile(outputBuffer));
     try {
         return await publishFile(staged, paths.filePath, tx);
     } catch (error) {

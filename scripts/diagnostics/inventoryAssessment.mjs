@@ -1,6 +1,5 @@
 import { FILE_DELETION_STATUS as State } from "../../lib/shared/constants/fileDeletionStatus.ts";
-import { STORAGE_QUOTA } from "../../lib/shared/constants/storageQuota.ts";
-import { assess } from "./quotaAssessment.mjs";
+import { assess, LEGACY_QUOTA_BYTES } from "./quotaAssessment.mjs";
 import { digest } from "./storage.mjs";
 
 /** Same identifier as the D07 samples of diagnostics:integrity. Grouping never uses it. */
@@ -136,10 +135,9 @@ function groupFacts(records) {
 }
 
 /**
- * Evidence that the bytes in the metadata were charged when the row was made.
- * Every version that stored a primary size reserved it in the same workflow,
- * and attachments were only charged by versions that also stored the size of
- * their parent. A zero does not prove the opposite, and no date is consulted.
+ * Simulates the retired policy for historical comparisons only. A positive
+ * size cannot establish that an actual reservation occurred, particularly
+ * for records created after retirement.
  */
 function reservationEvidence(record) {
     if (!isLive(record)) return "NOT_APPLICABLE";
@@ -441,8 +439,7 @@ function simulate(account, live, groups, coverage, limit) {
         proposedChargeableBytes: solid && !contradicted ? trusted : null,
         proposedExemptBytes: solid && !contradicted ? distinctBytes(exempt) : null,
         knownExemptCandidateBytes: distinctBytes(exempt),
-        // charge() releases every stored size, so correcting the metadata of an
-        // exempt file would later give back bytes that were never reserved.
+        // Historical exposure under the former size-based release rule.
         unreservedReleaseRiskBytes: solid ? parts.exemptReferenceBytes : null,
         requiresPerRecordReservation: unknown > 0,
     };
@@ -553,7 +550,7 @@ function assessAccount(user, records, groups, coverage, evidence, limit) {
         separation: strongest([pick("separation"), ...blocked]),
         reservation: strongest([pick("reservation"), ...blocked]),
     };
-    readiness.overall = strongest(Object.values(readiness));
+    readiness.overall = strongest([readiness.metadata, readiness.separation]);
     const verified = live.filter((record) => !record.physicalUnknown && record.size !== null && !record.unresolved);
     const physicalKnown = coverage.definitive && !user.membershipChanged &&
         live.every((record) => !record.physicalUnknown && Object.values(State).includes(record.state));
@@ -585,11 +582,7 @@ function assessAccount(user, records, groups, coverage, evidence, limit) {
         readiness,
         manualDecisionRequired: readiness.overall !== "NO_ACTION_REQUIRED",
         reasons: [...reasons].sort(),
-        finding:
-            current.needsInvestigation ||
-            readiness.overall !== "NO_ACTION_REQUIRED" ||
-            overLimit !== false ||
-            simulation.potentialOverLimit !== false,
+        finding: readiness.overall !== "NO_ACTION_REQUIRED" || records.some((record) => record.finding),
     };
 }
 
@@ -600,7 +593,7 @@ function assessAccount(user, records, groups, coverage, evidence, limit) {
  * @param {Awaited<ReturnType<typeof import("./inventoryEvidence.mjs").collectEvidence>>} evidence
  * @param {bigint} [limit]
  */
-export function assessInventory(evidence, limit = STORAGE_QUOTA.MAX_BYTES) {
+export function assessInventory(evidence, limit = LEGACY_QUOTA_BYTES) {
     const { accountsComplete, referencesComplete, revalidationComplete } = evidence.coverage;
     const coverage = {
         ...evidence.coverage,

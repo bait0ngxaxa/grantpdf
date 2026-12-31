@@ -7,7 +7,6 @@ import type { Prisma } from "@prisma/client";
  */
 export interface AccountLifecycle {
     status: string;
-    storageUsedBytes: bigint;
     /** Neither deleted_at nor purge_after is set. */
     unscheduled: boolean;
     /** Both are set and deleted_at <= purge_after. */
@@ -20,7 +19,6 @@ export interface AccountLifecycle {
 
 interface LifecycleRow {
     status: string;
-    storageUsedBytes: bigint;
     unscheduled: bigint | number;
     ordered: bigint | number;
     due: bigint | number;
@@ -39,7 +37,7 @@ export async function readAccountLifecycle(
     now: Date,
 ): Promise<AccountLifecycle | null> {
     const [row] = await tx.$queryRaw<LifecycleRow[]>`
-        SELECT status, storage_used_bytes AS storageUsedBytes, purge_after AS purgeAfter,
+        SELECT status, purge_after AS purgeAfter,
         deleted_at IS NULL AND purge_after IS NULL AS unscheduled,
         COALESCE(deleted_at <= purge_after, 0) AS ordered,
         COALESCE(deleted_at IS NOT NULL AND purge_after <= ${now}, 0) AS due,
@@ -48,7 +46,6 @@ export async function readAccountLifecycle(
     if (!row) return null;
     return {
         status: row.status,
-        storageUsedBytes: row.storageUsedBytes,
         unscheduled: Boolean(row.unscheduled),
         ordered: Boolean(row.ordered),
         due: Boolean(row.due),

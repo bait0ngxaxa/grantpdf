@@ -102,10 +102,30 @@ async function everything() {
 }
 const expecting = (id: number) => ({ "x-expected-user-id": String(id) });
 const once = (kind: Kind, times = 1) => ({
-    files: times, reports: kind === "report" ? times : 0, bytes: PDF.length * times, events: times, records: times, stored: times,
+    files: times, reports: kind === "report" ? times : 0, bytes: 0, events: times, records: times, stored: times,
 });
 
 describe.each(KINDS)("%s", (kind) => {
+    it("refuses staging without creating metadata or consuming the key", async () => {
+        const key = randomUUID();
+        vi.stubEnv("STORAGE_MIN_FREE_BYTES", String(Number.MAX_SAFE_INTEGER));
+        try {
+            expect(await send(kind, key)).toMatchObject({ status: 507, body: { code: "STORAGE_CAPACITY_INSUFFICIENT" } });
+            expect(await state()).toEqual(once(kind, 0));
+        } finally {
+            vi.unstubAllEnvs();
+        }
+        expect((await send(kind, key)).status).toBe(200);
+        expect(await state()).toEqual(once(kind));
+    });
+
+    it.each([1073741824, 1073741825])("keeps legacy bytes frozen at %i", async bytes => {
+        expect((await state()).bytes).toBe(0);
+        await prisma.user.update({ where: { id: owner }, data: { storageUsedBytes: bytes } });
+        expect((await send(kind, randomUUID())).status).toBe(200);
+        expect(await state()).toEqual({ ...once(kind), bytes });
+    });
+
     it("stores one result when the committed response is lost and the request is retried", async () => {
         const run = prisma.$transaction.bind(prisma);
         vi.spyOn(prisma, "$transaction").mockImplementationOnce(async (operation: Parameters<typeof run>[0]) => {

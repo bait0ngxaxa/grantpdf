@@ -3,6 +3,11 @@ import { prisma } from "@/lib/server/db";
 import { publicApiError } from "@/lib/shared/http/apiError";
 import { IDEMPOTENCY_CODES, USER_LIFECYCLE_STATUS } from "@/lib/shared/constants";
 
+export function fileSizeBytes(size: number): bigint {
+    if (!Number.isSafeInteger(size) || size <= 0) throw Error("INVALID_FILE_SIZE");
+    return BigInt(size);
+}
+
 export class StorageCommitUnknown extends Error {
     readonly kind = "public_api_error";
     readonly status = 503;

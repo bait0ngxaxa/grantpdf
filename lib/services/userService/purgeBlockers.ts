@@ -12,10 +12,6 @@ export interface UserPurgeBlockers {
     hasForeignReports: boolean;
 }
 
-export interface PurgeAccount {
-    storageUsedBytes: bigint;
-}
-
 /**
  * Rechecks the lifecycle inside a deletion transaction, at the full precision
  * stored by MySQL. The caller already holds the user row lock.
@@ -24,13 +20,12 @@ export async function assertPurgeDue(
     tx: Prisma.TransactionClient,
     userId: number,
     now: Date,
-): Promise<PurgeAccount> {
+): Promise<void> {
     const account = await readAccountLifecycle(tx, userId, now);
     if (account?.status !== USER_LIFECYCLE_STATUS.DELETED || !account.due) {
         throw new DeletionBlocked("PURGE_NOT_ELIGIBLE");
     }
     if (!account.ordered) throw new DeletionBlocked("PURGE_LIFECYCLE_INVALID");
-    return { storageUsedBytes: account.storageUsedBytes };
 }
 
 export function buildNoSharedProjectDataWhere(

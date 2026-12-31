@@ -59,7 +59,7 @@ describe("file deletion retry scheduling", () => {
         mocks.findFirst.mockResolvedValue({ deletionAttempts: 3 });
         const now = new Date("2026-07-20T01:00:00.000Z");
 
-        await scheduleFileDeletionRetry(12, 7, "quota unavailable", now);
+        await scheduleFileDeletionRetry(12, 7, "storage unavailable", now);
 
         expect(mocks.updateMany).toHaveBeenCalledWith(
             expect.objectContaining({

@@ -139,7 +139,7 @@ export function buildPlan(evidence, { userId = null, output = "summary" } = {}) 
             (r.bytes === 0n || r.references > 1) && !r.contentSha256) failures.add("CHECKSUM_REQUIRED");
     }
     const header = {
-        schemaVersion: 1, plannerVersion: "1.0.0", policy: "A2_INDEPENDENT_COPIES", policyStatus: "HYPOTHETICAL",
+        schemaVersion: 1, plannerVersion: "1.1.0", policy: "A2_INDEPENDENT_COPIES", policyStatus: "OBSOLETE_DO_NOT_EXECUTE",
         readOnly: true, mutationsPerformed: false, automaticRepairAllowed: false, businessApprovalRequired: true,
         coverage: { ...coverage, incomplete: sorted(coverage.incomplete) },
         globalAccounts: accounts.length, globalReferences: records.length, quotaLimitBytes: limit,

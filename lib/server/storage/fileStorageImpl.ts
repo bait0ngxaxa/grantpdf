@@ -1,4 +1,5 @@
 import path from "path";
+import { storageWriteFailure } from "./capacity";
 import { mkdir } from "fs/promises";
 import { fileTypeFromBuffer } from "file-type";
 import {
@@ -37,7 +38,7 @@ export function getRelativeStoragePath(
 }
 
 export async function ensureStorageDir(type: StorageType): Promise<void> {
-    await mkdir(STORAGE_PATHS[type], { recursive: true });
+    await mkdir(STORAGE_PATHS[type], { recursive: true }).catch(storageWriteFailure);
 }
 
 function normalizeStoredStoragePath(storagePath: string): string {

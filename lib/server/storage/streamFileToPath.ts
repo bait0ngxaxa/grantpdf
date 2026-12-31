@@ -39,17 +39,17 @@ export async function streamFileToPath(
     file: File,
     destinationPath: string,
 ): Promise<StreamedFileMetadata> {
-    const detectionStream = await fileTypeStream(
-        file.stream() as unknown as NodeReadableStream<Uint8Array>,
-        { sampleSize: 4100 },
-    );
-    const detectedMime = detectionStream.fileType?.mime;
-    const nodeDetectionStream = Readable.fromWeb(
-        detectionStream as unknown as NodeReadableStream<Uint8Array>,
-    );
     const hashingStream = new HashingTransform();
-
-    const staged = await stageFile(destinationPath, async handle => {
+    let detectedMime: string | undefined;
+    const staged = await stageFile(destinationPath, file.size, async handle => {
+        const detectionStream = await fileTypeStream(
+            file.stream() as unknown as NodeReadableStream<Uint8Array>,
+            { sampleSize: 4100 },
+        );
+        detectedMime = detectionStream.fileType?.mime;
+        const nodeDetectionStream = Readable.fromWeb(
+            detectionStream as unknown as NodeReadableStream<Uint8Array>,
+        );
         await pipeline(nodeDetectionStream, hashingStream, async chunks => {
             await writeFile(handle, chunks);
         });

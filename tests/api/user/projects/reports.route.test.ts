@@ -65,10 +65,6 @@ vi.mock("@/lib/services/documentRequestFingerprint", () => ({
     createDocumentRequestHash: vi.fn(),
 }));
 
-vi.mock("@/lib/services/storageQuotaService", () => ({
-    releaseStorageQuota: vi.fn(),
-    reserveStorageQuota: vi.fn(),
-}));
 
 vi.mock("@/lib/server/storage/uploadIdempotency", () => ({
     failUploadIdempotency: vi.fn(),
@@ -104,10 +100,6 @@ import {
 import {
     createProjectReportWithFile,
 } from "@/lib/services/projectReportService";
-import {
-    releaseStorageQuota,
-    reserveStorageQuota,
-} from "@/lib/services/storageQuotaService";
 import { REPORT_TYPES } from "@/lib/shared/constants";
 import { getClientIp } from "@/lib/api/requestContext";
 
@@ -125,8 +117,6 @@ const mockedCreateDocumentRequestHash = vi.mocked(createDocumentRequestHash);
 const mockedFailUploadIdempotency = vi.mocked(failUploadIdempotency);
 const mockedStartUploadIdempotency = vi.mocked(startUploadIdempotency);
 const mockedCreateProjectReportWithFile = vi.mocked(createProjectReportWithFile);
-const mockedReleaseStorageQuota = vi.mocked(releaseStorageQuota);
-const mockedReserveStorageQuota = vi.mocked(reserveStorageQuota);
 
 describe("project reports POST route resource guards", () => {
     beforeEach(() => {
@@ -248,8 +238,6 @@ describe("project reports POST route resource guards", () => {
             recordId: BigInt(1),
             leaseToken: "lease-token",
         } as never);
-        mockedReserveStorageQuota.mockResolvedValue(true);
-        mockedReleaseStorageQuota.mockResolvedValue(undefined);
         mockedFailUploadIdempotency.mockResolvedValue(undefined);
         mockedEnsureStorageDir.mockResolvedValue(undefined);
         mockedGetStoragePath.mockImplementation(

@@ -77,16 +77,11 @@ vi.mock("fs/promises", () => {
     };
 });
 
-vi.mock("@/lib/services/storageQuotaService", () => ({
-    releaseStorageQuota: vi.fn(),
-    reserveStorageQuota: vi.fn(),
-}));
 
 import { POST } from "@/app/api/(file)/file-upload/route";
-import { RATE_LIMIT, STORAGE_QUOTA } from "@/lib/shared/constants";
+import { RATE_LIMIT } from "@/lib/shared/constants";
 import { applyRateLimit } from "@/lib/server/rate-limit/rateLimit";
 import { prisma } from "@/lib/server/db";
-import { reserveStorageQuota } from "@/lib/services/storageQuotaService";
 import {
     getRelativeStoragePath,
     getStoragePath,
@@ -103,7 +98,6 @@ import { completeDocumentIdempotency } from "@/lib/services/documentIdempotencyS
 const mockedApplyRateLimit = vi.mocked(applyRateLimit);
 const mockedProjectFindFirst = vi.mocked(prisma.project.findFirst);
 const mockedTransaction = vi.mocked(prisma.$transaction);
-const mockedReserveStorageQuota = vi.mocked(reserveStorageQuota);
 const mockedGetRelativeStoragePath = vi.mocked(getRelativeStoragePath);
 const mockedGetStoragePath = vi.mocked(getStoragePath);
 const mockedStreamFileToPath = vi.mocked(streamFileToPath);
@@ -228,7 +222,6 @@ describe("file upload route resource guards", () => {
             name: "test-project",
             description: null,
         } as never);
-        mockedReserveStorageQuota.mockResolvedValue(true);
         vi.mocked(invalidateDashboardStats).mockResolvedValue(undefined);
         if (phase === "completion") mockedCompleteDocumentIdempotency.mockRejectedValueOnce(new Error("COMPLETION_UNAVAILABLE"));
         if (phase === "cache") vi.mocked(invalidateDashboardStats).mockRejectedValueOnce(new Error("CACHE"));
@@ -263,7 +256,6 @@ describe("file upload route resource guards", () => {
         const response = await POST(request);
 
         expect(mockedCompleteDocumentIdempotency).toHaveBeenCalledOnce();
-        expect(mockedReserveStorageQuota).toHaveBeenCalledOnce();
         if (phase !== "completion") {
             expect(response.status).toBe(phase === "cache" || phase === "audit" ? 200 : phase === "unknown" ? 503 : 500);
             expect(response.headers.get("Idempotency-Outcome")).toBe(
@@ -283,7 +275,7 @@ describe("file upload route resource guards", () => {
         );
     });
 
-    it("rejects uploads when the atomic storage reservation would exceed quota", async () => {
+    it("rejects insufficient staging capacity before publication", async () => {
         const formData = new FormData();
         const file = new File(["file-content"], "document.pdf", {
             type: "application/pdf",
@@ -302,14 +294,17 @@ describe("file upload route resource guards", () => {
             name: "โครงการทดสอบ",
             description: null,
         } as never);
-        mockedReserveStorageQuota.mockResolvedValue(false);
+        mockedStreamFileToPath.mockRejectedValueOnce({
+            kind: "public_api_error", status: 507, code: "STORAGE_CAPACITY_INSUFFICIENT",
+            publicMessage: "พื้นที่จัดเก็บของระบบไม่เพียงพอ กรุณาติดต่อผู้ดูแลระบบ",
+        });
 
         const request = {
             url: "http://localhost/api/file-upload",
             method: "POST",
             headers: new Headers({
                 "x-real-ip": "203.0.113.10",
-                "idempotency-key": "upload-key-quota",
+                "idempotency-key": "upload-key-capacity",
             }),
             formData: vi.fn().mockResolvedValue(formData),
         } as unknown as NextRequest;
@@ -318,11 +313,6 @@ describe("file upload route resource guards", () => {
         const body = await response.json();
 
         expect(response.status).toBe(507);
-        expect(body).toEqual({ error: STORAGE_QUOTA.EXCEEDED_MESSAGE });
-        expect(mockedReserveStorageQuota).toHaveBeenCalledWith(
-            7,
-            file.size,
-            expect.anything(),
-        );
+        expect(body).toEqual({ error: "พื้นที่จัดเก็บของระบบไม่เพียงพอ กรุณาติดต่อผู้ดูแลระบบ", code: "STORAGE_CAPACITY_INSUFFICIENT" });
     });
 });

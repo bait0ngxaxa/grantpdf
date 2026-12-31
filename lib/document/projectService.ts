@@ -1,4 +1,4 @@
-import { lockFileAccess, persistStorage } from "@/lib/services/filePersistence";
+import { fileSizeBytes, lockFileAccess, persistStorage } from "@/lib/services/filePersistence";
 import type { Prisma } from "@prisma/client";
 import { publicApiError } from "@/lib/shared/http/apiError";
 import {
@@ -7,7 +7,6 @@ import {
 } from "@/lib/services/projectService";
 import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
 import { notifyProjectDocumentUploaded } from "@/lib/services/notificationEventService";
-import { reserveStorageQuota } from "@/lib/services/storageQuotaService";
 
 const MAX_DATABASE_ID = 2_147_483_647;
 
@@ -122,21 +121,13 @@ export async function createUserFileRecord(
         tx: Prisma.TransactionClient,
     ): Promise<{ id: number }> => {
         await lockFileAccess(tx, input.userId, input.projectId);
-        const hasStorageQuota = await reserveStorageQuota(
-            input.userId,
-            input.fileSize,
-            tx,
-        );
-        if (!hasStorageQuota) {
-            throw new Error("STORAGE_QUOTA_EXCEEDED");
-        }
 
         const createdFile = await tx.userFile.create({
             data: {
                 originalFileName: fileNameWithExt,
                 storagePath: input.storagePath,
                 fileExtension: normalizedExtension,
-                fileSize: BigInt(input.fileSize),
+                fileSize: fileSizeBytes(input.fileSize),
                 userId: input.userId,
                 projectId: input.projectId,
             },

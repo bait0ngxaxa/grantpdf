@@ -39,7 +39,6 @@ import {
 } from "@/lib/validation/schemas";
 import { SIGNATURE_UPLOAD } from "@/lib/shared/constants";
 import { invalidateDashboardStats } from "@/lib/services/dashboardStatsCache";
-import { reserveStorageQuota } from "@/lib/services/storageQuotaService";
 
 const ALLOWED_SIGNATURE_MIME_TYPES = new Set(["image/png", "image/jpeg"]);
 const MAX_SIGNATURE_SIZE_BYTES = SIGNATURE_UPLOAD.MAX_SIZE_MB * 1024 * 1024;
@@ -405,21 +404,6 @@ export async function handleApprovalGeneration(
                     fileSize: outputBuffer.byteLength,
                     extension: "docx",
                 });
-
-                const attachmentBytes = copiedAttachments.files.reduce(
-                    (total, file) => total + file.fileSize,
-                    0,
-                );
-                if (
-                    attachmentBytes > 0 &&
-                    !(await reserveStorageQuota(
-                        userId,
-                        attachmentBytes,
-                        tx,
-                    ))
-                ) {
-                    throw new Error("STORAGE_QUOTA_EXCEEDED");
-                }
 
                 if (copiedAttachments.files.length > 0) {
                     const sources = await tx.$queryRaw<{ id: number }[]>`

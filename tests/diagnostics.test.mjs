@@ -474,13 +474,13 @@ it("does not publish incomplete quota totals as zero", async () => {
     expect(report.exitCode).toBe(2);
 });
 it.each([
-    ["100", "10", "10", "MEDIUM"],
-    ["0", "120", "60", "MEDIUM"],
-    ["0", "110", "110", "HIGH"],
-    ["90", "10", "10", "INFO"],
+    ["100", "10", "10"],
+    ["0", "120", "60"],
+    ["0", "110", "110"],
+    ["90", "10", "10"],
 ])(
     "separates active %s, outstanding %s and largest %s",
-    async (activeBytes, deletingBytes, largestRelease, severity) => {
+    async (activeBytes, deletingBytes, largestRelease) => {
         const { c } = await fixtureChecks([], {
             "t.storage_used_bytes": [
                 {
@@ -493,8 +493,9 @@ it.each([
                 },
             ],
         });
-        expect(c.D09.severity).toBe(severity);
-        expect(c.D09.findingCount).toBe(severity === "INFO" ? 0 : 1);
+        expect(c.D09.severity).toBe("INFO");
+        expect(c.D09.findingCount).toBe(0);
+        expect(c.D09.metrics.accountingStatus).toBe("RETIRED_INFORMATIONAL_ONLY");
     },
 );
 it("marks legacy replay as blocked independently of response and resource checks", async () => {
