@@ -56,6 +56,7 @@ vi.mock("@/lib/services/notificationEventService", () => ({
 
 vi.mock("@/lib/services/documentRequestFingerprint", () => ({
     createDocumentRequestHash: vi.fn(),
+    hashFileContent: vi.fn(async () => "content-hash"),
 }));
 
 vi.mock("@/lib/services/documentIdempotencyService", () => ({
@@ -83,6 +84,7 @@ import { RATE_LIMIT } from "@/lib/shared/constants";
 import { applyRateLimit } from "@/lib/server/rate-limit/rateLimit";
 import { prisma } from "@/lib/server/db";
 import {
+    ensureStorageDir,
     getRelativeStoragePath,
     getStoragePath,
     streamFileToPath,
@@ -93,7 +95,8 @@ import {
     startUploadIdempotency,
 } from "@/lib/server/storage/uploadIdempotency";
 import { createDocumentRequestHash } from "@/lib/services/documentRequestFingerprint";
-import { completeDocumentIdempotency } from "@/lib/services/documentIdempotencyService";
+import { publishFile } from "@/lib/server/storage/publish";
+import { completeDocumentIdempotency, startDocumentIdempotencyHeartbeat } from "@/lib/services/documentIdempotencyService";
 
 const mockedApplyRateLimit = vi.mocked(applyRateLimit);
 const mockedProjectFindFirst = vi.mocked(prisma.project.findFirst);
@@ -143,6 +146,64 @@ describe("file upload route resource guards", () => {
             userId: 7,
             session: { user: { email: "tester@example.com" } },
         } as never);
+    });
+
+    function upload(size = 3): Promise<NextResponse> {
+        mockedApplyRateLimit.mockResolvedValue({ success: true, remaining: 9, resetTime: Date.now(), headers: {} });
+        mockedProjectFindFirst.mockResolvedValue({ id: 12 } as never);
+        const form = new FormData();
+        const file = new File(["abc"], "file.pdf");
+        Object.defineProperty(file, "size", { value: size });
+        form.set("file", file);
+        form.set("projectId", "12");
+        return POST({
+            headers: new Headers({ "idempotency-key": "upload-test" }),
+            formData: async () => form,
+        } as unknown as NextRequest);
+    }
+
+    it.each([200, 409, 503])("returns non-admitted %i without storage work", async status => {
+        const response = NextResponse.json({ status }, { status });
+        mockedStartUploadIdempotency.mockResolvedValueOnce({ type: "response", response });
+        expect(await upload()).toBe(response);
+        expect(startDocumentIdempotencyHeartbeat).not.toHaveBeenCalled();
+        expect(ensureStorageDir).not.toHaveBeenCalled();
+        expect(streamFileToPath).not.toHaveBeenCalled();
+        expect(publishFile).not.toHaveBeenCalled();
+        expect(mockedTransaction).not.toHaveBeenCalled();
+        expect(logAudit).not.toHaveBeenCalled();
+    });
+
+    it.each([0, 15 * 1024 * 1024 + 1])("rejects %i bytes before hashing", async size => {
+        expect((await upload(size)).status).toBe(400);
+        expect(mockedCreateDocumentRequestHash).not.toHaveBeenCalled();
+        expect(startUploadIdempotency).not.toHaveBeenCalled();
+        expect(ensureStorageDir).not.toHaveBeenCalled();
+        expect(streamFileToPath).not.toHaveBeenCalled();
+    });
+
+    it.each(["directory", "stream", "digest", "mime", "publish"])("closes the lease on %s failure", async phase => {
+        const stop = vi.fn();
+        vi.mocked(startDocumentIdempotencyHeartbeat).mockReturnValueOnce(stop);
+        if (phase === "directory") vi.mocked(ensureStorageDir).mockRejectedValueOnce(Error("mkdir"));
+        if (phase === "stream") mockedStreamFileToPath.mockRejectedValueOnce(Error("stream"));
+        if (phase === "digest") mockedStreamFileToPath.mockResolvedValueOnce({
+            staged: { path: "tmp/owned", dev: BigInt(1), ino: BigInt(1) },
+            detectedMime: "application/pdf", contentHash: "different",
+        });
+        if (phase === "mime") mockedValidateDetectedFileMime.mockReturnValueOnce({
+            valid: false, error: "invalid", detectedMime: "image/png",
+        });
+        if (phase === "publish") vi.mocked(publishFile).mockRejectedValueOnce(Error("publish"));
+        const response = await upload();
+        expect(response.status).toBe(phase === "mime" ? 400 : 500);
+        if (phase === "mime") expect(await response.json()).toEqual({ error: "invalid", detectedMime: "image/png" });
+        expect(response.headers.get("Idempotency-Outcome")).toBe("IDEMPOTENCY_FAILED");
+        expect(mockedFailUploadIdempotency).toHaveBeenCalledWith(BigInt(1), "lease-token", expect.anything());
+        expect(stop).toHaveBeenCalledOnce();
+        expect(mockedTransaction).not.toHaveBeenCalled();
+        if (phase !== "publish") expect(publishFile).not.toHaveBeenCalled();
+        if (["digest", "mime", "publish"].includes(phase)) expect(unlink).toHaveBeenCalledWith("tmp/owned");
     });
 
     it("rejects requests without an idempotency key before reading the upload", async () => {

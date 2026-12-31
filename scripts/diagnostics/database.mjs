@@ -425,7 +425,7 @@ JOIN LATERAL (
 ) q ON TRUE`,
         (r) => {
             if (r.missingMetadata || r.recorded === null) {
-                quota.issue("missingMetadata", { userId: r.id });
+                quota.issue("missingMetadata", { userId: r.id }, "MEDIUM", true);
                 quota.partial("missing quota metadata");
                 assessments.add(r, disk.account(r.id));
                 return;
@@ -462,7 +462,7 @@ JOIN LATERAL (
             if (outstanding > recorded) reasons.push("aggregateReleaseRisk");
             if (recorded > LEGACY_QUOTA_BYTES) reasons.push("overLimit");
             if (logical > LEGACY_QUOTA_BYTES) quota.count("logicalOverLimit");
-            if (r.uncertain) quota.issue("ambiguous", { ...sample, reasons }, "LOW");
+            if (r.uncertain) quota.issue("ambiguous", { ...sample, reasons }, "LOW", true);
             else if (reasons.length) quota.sample({ ...sample, reasons, historical: true });
             for (const reason of reasons) if (reason !== "ambiguous") quota.count(reason);
         },

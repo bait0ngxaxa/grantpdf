@@ -42,9 +42,7 @@ vi.mock("@/lib/api/body", () => ({
 vi.mock("@/lib/api/responses", async (importOriginal) => ({
     withIdempotencyOutcome: (await importOriginal<typeof Responses>())
         .withIdempotencyOutcome,
-    publicErrorResponse: vi.fn(() =>
-        NextResponse.json({ error: "error" }, { status: 500 }),
-    ),
+    publicErrorResponse: (await importOriginal<typeof Responses>()).publicErrorResponse,
     rateLimitExceededResponse: vi.fn(),
     validationErrorResponse: vi.fn(
         (message: string, headers?: HeadersInit) =>
@@ -224,6 +222,25 @@ describe("project reports POST route resource guards", () => {
     });
 
 
+    it.each([0, 15 * 1024 * 1024 + 1])("rejects %i bytes before report admission", async size => {
+        mockedRequireUserSession.mockResolvedValue({ userId: 7 } as never);
+        mockedIsGuardError.mockReturnValue(false);
+        const file = new File(["abc"], "report.pdf");
+        Object.defineProperty(file, "size", { value: size });
+        const form = new FormData();
+        form.set("file", file);
+        form.set("reportType", REPORT_TYPES.PROGRESS);
+        const response = await POST({
+            headers: new Headers({ "idempotency-key": "report-size" }),
+            formData: async () => form,
+        } as unknown as NextRequest, { params: Promise.resolve({ id: "12" }) });
+        expect(response.status).toBe(400);
+        expect(mockedCreateDocumentRequestHash).not.toHaveBeenCalled();
+        expect(mockedStartUploadIdempotency).not.toHaveBeenCalled();
+        expect(mockedEnsureStorageDir).not.toHaveBeenCalled();
+        expect(mockedStreamFileToPath).not.toHaveBeenCalled();
+    });
+
     it("streams the report file through the shared storage helper", async () => {
         mockedRequireUserSession.mockResolvedValue({
             userId: 7,
@@ -283,7 +300,8 @@ describe("project reports POST route resource guards", () => {
             params: Promise.resolve({ id: "12" }),
         });
 
-        expect(response.status).toBe(500);
+        expect(response.status).toBe(400);
+        expect(await response.json()).toEqual({ error: "invalid test fixture" });
         expect(response.headers.get("Idempotency-Outcome")).toBe(
             "IDEMPOTENCY_FAILED",
         );

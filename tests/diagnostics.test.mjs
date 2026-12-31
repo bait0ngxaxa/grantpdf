@@ -465,6 +465,31 @@ it("does not label a missing deadline as future purge", async () => {
     expect(c.D03.metrics).toMatchObject({ unknownSchedule: 1, unknownDeletionRisk: 1 });
     expect(c.D03.samples[0].eligible).toBeNull();
 });
+it.each([
+    [1, [false, true], [2]],
+    [2, [false, false, true, true], [4, 3]],
+    [1, [true, false], [1]],
+    [1, [false, false], [1]],
+    [0, [false, true], []],
+    [1, [true], [1]],
+])("prioritizes D09 integrity samples at limit %i for %j", async (limit, flags, ids) => {
+    const rows = flags.map((uncertain, index) => ({
+        id: index + 1, uncertain, recorded: "0", activeBytes: "1", deletingBytes: "2",
+        largestRelease: "2", outstanding: "2",
+    }));
+    const { c, report } = await fixtureChecks(["--sample-limit=" + limit], { "t.storage_used_bytes": rows });
+    const findings = flags.filter(Boolean).length;
+    expect(c.D09.samples.map(sample => sample.userId)).toEqual(ids);
+    expect(c.D09.findingCount).toBe(findings);
+    expect(c.D09.severity).toBe(findings ? "LOW" : "INFO");
+    expect(c.D09.metrics.ambiguous ?? 0).toBe(findings);
+    expect(c.D09.metrics).toMatchObject({
+        accountingStatus: "RETIRED_INFORMATIONAL_ONLY", belowMetadata: rows.length,
+        individualReleaseRisk: rows.length, aggregateReleaseRisk: rows.length,
+    });
+    expect(report.exitCode).toBe(findings ? 1 : 0);
+});
+
 it("does not publish incomplete quota totals as zero", async () => {
     const { c, report } = await fixtureChecks([], {
         "t.storage_used_bytes": [{ id: 1, missingMetadata: 1 }],
