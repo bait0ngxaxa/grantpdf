@@ -64,6 +64,7 @@ async function main(): Promise<void> {
         const port = /^127\.0\.0\.1:(\d+)$/.exec(binding)?.[1];
         const url = `mysql://grant_test:${password}@127.0.0.1:${port}/grantpdf_ci`;
         const readerPassword = randomBytes(32).toString("hex");
+        const repairPassword = randomBytes(32).toString("hex");
         const env = {
             ...process.env,
             NODE_ENV: "test",
@@ -71,6 +72,7 @@ async function main(): Promise<void> {
             REDIS_URL: "",
             TEST_MYSQL_PORT: port,
             TEST_READER_PASSWORD: readerPassword,
+            TEST_REPAIR_PASSWORD: repairPassword,
             TEST_DATABASE_URL: url,
             DATABASE_URL: url,
         } as const;
@@ -122,6 +124,18 @@ async function main(): Promise<void> {
              CREATE DATABASE grantpdf_ci CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`,
         );
         run(prisma, "migrate", "deploy");
+        docker(
+            ["exec", "-i", id, "sh", "-c", 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot'],
+            process.env,
+            `CREATE USER 'repair_writer'@'%' IDENTIFIED BY '${repairPassword}';
+             GRANT SELECT ON grantpdf_ci.User TO 'repair_writer'@'%';
+             GRANT SELECT, UPDATE(file_size, updated_at) ON grantpdf_ci.UserFile TO 'repair_writer'@'%';
+             GRANT SELECT, UPDATE(filePath, updated_at) ON grantpdf_ci.AttachmentFile TO 'repair_writer'@'%';
+             GRANT SELECT ON grantpdf_ci.Project TO 'repair_writer'@'%';
+             GRANT SELECT ON grantpdf_ci.ProjectCoOwner TO 'repair_writer'@'%';
+             GRANT SELECT ON grantpdf_ci.ProjectReport TO 'repair_writer'@'%';
+             GRANT SELECT, INSERT ON grantpdf_ci.audit_logs TO 'repair_writer'@'%';`,
+        );
         run(
             prisma,
             "migrate",

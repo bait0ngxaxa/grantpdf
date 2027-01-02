@@ -6,8 +6,12 @@ import { digest, folders, normalize, storageChecks } from "./storage.mjs";
 const { sql } = Prisma;
 const CAPACITY = 250000;
 
-const accounts = sql`t.status,CAST(t.storage_used_bytes AS CHAR) AS recorded FROM User t`;
-const primaries = sql`t.userId,u.id AS owner,t.projectId,p.userId AS projectOwner,t.storagePath AS path,
+const historicalAccounts = sql`t.status,CAST(t.storage_used_bytes AS CHAR) AS recorded FROM User t`;
+const primaryProjection = (integrity) => sql`${integrity ? sql`
+t.fileExtension, (u.deleted_at IS NOT NULL OR u.purge_after IS NOT NULL) AS retiring,
+(p.deleted_at IS NOT NULL OR (p.userId <> t.userId AND NOT (p.allowCoOwners AND EXISTS
+    (SELECT 1 FROM ProjectCoOwner m WHERE m.projectId=p.id AND m.coOwnerUserId=t.userId)))) AS unauthorized,
+` : Prisma.empty}t.userId,u.id AS owner,t.projectId,p.userId AS projectOwner,t.storagePath AS path,
 t.deletion_status AS state,CAST(t.file_size AS CHAR) AS bytes,${marker(sql`t`)} AS marker,
 t.deletion_attempts AS attempts,t.deletion_next_attempt_at IS NOT NULL AS scheduled,
 (SELECT COUNT(*) FROM AttachmentFile a WHERE a.userFileId=t.id) AS attachments
@@ -26,6 +30,7 @@ const fingerprint = (row) =>
         JSON.stringify(
             [
                 row.userId, row.owner, row.projectId, row.projectOwner, row.path, row.state, row.bytes,
+                ...(row.fileExtension === undefined ? [] : [row.fileExtension, row.retiring, row.unauthorized]),
                 row.marker, row.attempts, row.scheduled, row.attachments, row.parent, row.parentId, row.parentBytes,
             ].map(String),
         ),
@@ -38,6 +43,9 @@ function toRecord(row, found) {
         parentId: row.attachment ? row.parent : null,
         parentExists: !row.attachment || row.parentId !== null,
         userId: row.userId,
+        fileExtension: row.fileExtension,
+        retiring: Boolean(row.retiring),
+        unauthorized: Boolean(row.unauthorized),
         ownerExists: row.owner !== null,
         projectId: row.projectId,
         projectOwnerId: row.projectOwner,
@@ -82,6 +90,8 @@ export async function collectEvidence(read, options, signal, capacity = CAPACITY
         folders.map((folder) => [folder, { verification: "UNVERIFIED", traversed: false }]),
     );
     const incomplete = [];
+    const accounts = options.integrity ? sql`t.status FROM User t` : historicalAccounts;
+    const primaries = primaryProjection(options.integrity);
     const late = { records: [], accounts: new Set() };
     let capacityExceeded = false;
 
@@ -124,14 +134,14 @@ export async function collectEvidence(read, options, signal, capacity = CAPACITY
         },
     );
 
-    // Balances are read first and last, so an upload or deletion in between shows.
+    // Accounts are read first and last, so an upload or deletion in between shows.
     const accountsRead = await phase("accounts", async () => {
         for await (const rows of scan(accounts))
             for (const { id, status, recorded } of rows)
                 bounded(users, id, {
                     id,
                     status,
-                    recorded: recorded === null ? null : BigInt(recorded),
+                    ...(options.integrity ? {} : { recorded: recorded === null ? null : BigInt(recorded) }),
                     changed: false,
                 });
     });
@@ -225,7 +235,7 @@ export async function collectEvidence(read, options, signal, capacity = CAPACITY
                     if (!user) late.accounts.add(id);
                     else {
                         user.revisited = true;
-                        user.balanceChanged = String(user.recorded) !== String(recorded);
+                        user.balanceChanged = !options.integrity && String(user.recorded) !== String(recorded);
                         user.changed ||= user.status !== status || user.balanceChanged;
                     }
                 }

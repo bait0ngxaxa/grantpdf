@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import { parsePlan } from "../scripts/diagnostics/storage-repair-plan.mjs";
 import { checksum, collectPlanEvidence } from "../scripts/diagnostics/repairSources.mjs";
+import { buildPlan as integrityPlan } from "../scripts/diagnostics/filePlan.mjs";
 import { buildPlan, planDigest, renderPlan } from "../scripts/diagnostics/repairPlan.mjs";
 import { connection } from "../scripts/diagnostics/reader.mjs";
 import { parseInventory } from "../scripts/diagnostics/storage-inventory.mjs";
@@ -65,6 +66,7 @@ function database({ users, files = [], attachments = [], owners = {} }) {
                 tables.files.map((file) => ({
                     id: file.id,
                     path: file.path,
+                    ...(query.sql.includes("t.fileExtension") ? { fileExtension: "pdf" } : {}),
                     bytes: String(file.bytes),
                     attachments: BigInt(tables.attachments.filter(({ parent }) => parent === file.id).length),
                     ...relation(file),
@@ -932,6 +934,39 @@ describe("A2 read-only planner", () => {
     }
     const plan = (evidence, scope = {}) => JSON.parse(renderPlan(buildPlan(evidence, { ...options, ...scope })));
     beforeEach(() => store({ [path]: 20681 }));
+
+    it("isolates file proposals from accounting and rejects unsafe evidence", async () => {
+        const data = fixture();
+        const inspectFiles = async () => {
+            const evidence = await scan(data, { integrity: true });
+            expect(evidence.users.get(6)).not.toHaveProperty("recorded");
+            return integrityPlan(evidence, options);
+        };
+        const first = await inspectFiles();
+        expect(first).toMatchObject({ metadataCorrections: 1, independentCopies: 0 });
+        data.users[0].recorded = 99999;
+        expect((await inspectFiles()).planDigest).toBe(first.planDigest);
+        data.files[0].bytes = 20681;
+        expect((await inspectFiles()).status).toBe("NO_CHANGE");
+        data.attachments.push({ id: 1, parent: 15, bytes: 20681, path });
+        expect(await inspectFiles()).toMatchObject({ metadataCorrections: 0, independentCopies: 1 });
+        data.files[0].bytes = 0;
+        expect(await inspectFiles()).toMatchObject({ metadataCorrections: 1, independentCopies: 1 });
+        data.attachments.push({ ...data.attachments[0], id: 2 });
+        expect((await inspectFiles()).status).toBe("BLOCKED");
+        data.attachments = [];
+        data.files[0].bytes = 1;
+        expect((await inspectFiles()).status).toBe("BLOCKED");
+        data.files[0].bytes = 0;
+        data.files[0].state = "deleting";
+        expect((await inspectFiles()).status).toBe("BLOCKED");
+        data.files[0].state = "active";
+        await writeFile(join(root, path), "");
+        expect((await inspectFiles()).status).toBe("BLOCKED");
+        await rm(join(root, path));
+        expectIncomplete(await inspectFiles());
+        expectIncomplete(integrityPlan(await scan(data, { integrity: true }, undefined, 0), options));
+    });
 
     function expectIncomplete(report) {
         expect(report).toMatchObject({ status: "INCOMPLETE", complete: false, exitCode: 2, planDigest: null,

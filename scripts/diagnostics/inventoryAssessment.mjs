@@ -591,9 +591,9 @@ function assessAccount(user, records, groups, coverage, evidence, limit) {
  * ended, so a late failure cannot leave an earlier verdict in place.
  *
  * @param {Awaited<ReturnType<typeof import("./inventoryEvidence.mjs").collectEvidence>>} evidence
- * @param {bigint} [limit]
+ * @param {boolean} historical
  */
-export function assessInventory(evidence, limit = LEGACY_QUOTA_BYTES) {
+function assessReferences(evidence, historical) {
     const { accountsComplete, referencesComplete, revalidationComplete } = evidence.coverage;
     const coverage = {
         ...evidence.coverage,
@@ -615,17 +615,28 @@ export function assessInventory(evidence, limit = LEGACY_QUOTA_BYTES) {
     for (const record of records) {
         const group = facts.get(record.path) ?? groupFacts([record]);
         record.references = group.count;
-        record.reservation = reservationEvidence(record);
+        if (historical) record.reservation = reservationEvidence(record);
         record.reasons = recordReasons(record, group, coverage);
         record.unresolved = record.changed || (isLive(record) && [...record.reasons].some((reason) => unresolvable.has(reason)));
         if (record.unresolved && record.path !== null) group.unresolved = true;
-        record.readiness = recordReadiness(record, record.reasons, record.reservation);
+        if (historical) record.readiness = recordReadiness(record, record.reasons, record.reservation);
         record.classification = classifications.find((reason) => record.reasons.has(reason)) ?? "INCOMPLETE_EVIDENCE";
         record.finding = [...record.reasons].some((reason) => !harmless.has(reason));
     }
     const groups = [];
     for (const [path, list] of byPath)
         if (list.length > 1) groups.push(describeGroup(path, list, coverage.definitive));
+    return { coverage, records, groups, byUser, facts };
+}
+
+export function integrityReferences(evidence) {
+    const { coverage, records, groups } = assessReferences(evidence, false);
+    const accounts = [...evidence.users.values()].map(({ id, status }) => ({ userId: id, accountStatus: status }));
+    return { coverage, records, groups, accounts };
+}
+
+export function assessInventory(evidence, limit = LEGACY_QUOTA_BYTES) {
+    const { coverage, records, groups, byUser, facts } = assessReferences(evidence, true);
     return {
         coverage,
         limit,

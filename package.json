@@ -4,6 +4,8 @@
   "private": true,
   "scripts": {
     "diagnostics:integrity": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/diagnostics/data-integrity-check.mjs",
+    "diagnostics:file-repair-plan": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/diagnostics/file-repair-plan.mjs",
+    "maintenance:file-repair": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/maintenance/file-repair.mjs",
     "diagnostics:storage-repair-plan": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/diagnostics/storage-repair-plan.mjs",
     "diagnostics:storage-inventory": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/diagnostics/storage-inventory.mjs",
     "dev": "next dev",

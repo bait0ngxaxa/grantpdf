@@ -75,6 +75,7 @@ npm run test:coverage  # test พร้อม coverage
 เอกสารเฉพาะส่วน:
 
 - [ตรวจความสอดคล้องของข้อมูลแบบอ่านอย่างเดียว](docs/operations/data-integrity-diagnostics.md)
+- [คู่มือซ่อมความถูกต้องของไฟล์ย้อนหลัง PR8B](docs/operations/historical-file-integrity-repair.md)
 - [ยกเลิกโควตารายบัญชีและตรวจพื้นที่ว่างก่อนเปลี่ยนรุ่น](docs/operations/storage-quota-retirement.md)
 - [สำรวจไฟล์เก่าและจำลองโควตาแบบอ่านอย่างเดียว](docs/operations/historical-storage-inventory.md)
 - [การบันทึกโครงการพร้อมกันและการตรวจรายงาน](docs/operations/project-concurrency-and-report-integrity.md)
