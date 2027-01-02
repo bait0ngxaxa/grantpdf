@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import { parsePlan } from "../scripts/diagnostics/storage-repair-plan.mjs";
 import { checksum, collectPlanEvidence } from "../scripts/diagnostics/repairSources.mjs";
+import { admit } from "../scripts/maintenance/review.mjs";
 import { buildPlan as integrityPlan } from "../scripts/diagnostics/filePlan.mjs";
 import { buildPlan, planDigest, renderPlan } from "../scripts/diagnostics/repairPlan.mjs";
 import { connection } from "../scripts/diagnostics/reader.mjs";
@@ -934,6 +935,58 @@ describe("A2 read-only planner", () => {
     }
     const plan = (evidence, scope = {}) => JSON.parse(renderPlan(buildPlan(evidence, { ...options, ...scope })));
     beforeEach(() => store({ [path]: 20681 }));
+
+    it.each([false, true])("keeps empty inactive accounts in independent plans (copy=%s)", async copy => {
+        const data = fixture();
+        data.users.push({ id: 10, status: "deleted" });
+        if (copy) {
+            data.files[0].bytes = 20681;
+            data.attachments.push({ id: 1, parent: 15, path, bytes: 20681 });
+        }
+        const report = integrityPlan(await scan(data, { integrity: true }), options);
+        expect(report).toMatchObject({ globalAccounts: 3, blockedAccounts: 0, affectedAccounts: 1,
+            independentCopies: Number(copy), metadataCorrections: Number(!copy) });
+        expect(report.accounts[2]).toMatchObject({ accountStatus: "deleted", status: "NO_CHANGE" });
+        expect(admit(report, 6).userId).toBe(6);
+        expect(() => admit(report, 10)).toThrow();
+    });
+
+    it("isolates local findings while binding all accounts and refusing global ambiguity", async () => {
+        const data = fixture();
+        await store({ "documents/local": 4 });
+        data.files.push({ ...primary(16, 9, "documents/local"), userId: 9, projectId: 16 });
+        const read = () => scan(data, { integrity: true });
+        const evidence = await read();
+        const mixed = integrityPlan(evidence, options);
+        expect(mixed).toMatchObject({ status: "REVIEWABLE_FILE_INTEGRITY_PROPOSAL", blockedAccounts: 1,
+            globalBlockingReasons: [], affectedAccounts: 1, exitCode: 1 });
+        expect(mixed.accounts[1].blockingReasons).toContain("NONZERO_SIZE_MISMATCH");
+        expect(admit(mixed, 6).userId).toBe(6);
+        expect(() => admit(mixed, 9)).toThrow();
+        for (const patch of [{ state: "deleting" }, { marker: "retry" }]) {
+            const changed = { ...evidence, records: structuredClone(evidence.records) };
+            Object.assign(changed.records[0], patch);
+            expect(() => admit(integrityPlan(changed, options), 6)).toThrow();
+        }
+        for (const change of [
+            e => { e.coverage.revalidationComplete = false; },
+            e => { e.coverage.capacityExceeded = true; },
+            e => { e.records[1].identity = e.records[0].identity; },
+            e => { e.records[1].links = 2; },
+            e => { e.users.delete(9); },
+            e => { e.records[1].projectOwnerId = 999; },
+            e => { e.records[1].path = path; },
+        ]) {
+            const modified = { ...evidence, users: structuredClone(evidence.users),
+                records: structuredClone(evidence.records), coverage: structuredClone(evidence.coverage) };
+            change(modified);
+            expect(() => admit(integrityPlan(modified, options), 6)).toThrow();
+        }
+        data.users[0].status = "deleted";
+        const inactive = integrityPlan(await read(), options);
+        expect(inactive.planDigest).not.toBe(mixed.planDigest);
+        expect(() => admit(inactive, 6)).toThrow();
+    });
 
     it("isolates file proposals from accounting and rejects unsafe evidence", async () => {
         const data = fixture();

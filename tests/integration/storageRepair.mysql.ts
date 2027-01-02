@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, rename, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fork, spawnSync } from "node:child_process";
@@ -33,9 +33,10 @@ it.skipIf(process.platform !== "linux")("survives death during publication, roll
         await db.user.deleteMany();
         for (const dir of ["documents", "attachments", "reports", ".a2"])
             await mkdir(join(root, dir), { mode: 0o700 });
-        await db.user.createMany({ data: [6, 7].map(id => ({
+        await db.user.createMany({ data: [6, 7, 8].map(id => ({
             id, name: "synthetic", email: "repair" + id + "@example.invalid", password: "disabled",
         })) });
+        const inactive = await db.user.update({ where: { id: 8 }, data: { status: "deleted", deletedAt: new Date() } });
         await db.project.create({ data: { id: 15, userId: 6, name: "synthetic" } });
         const sizes = [137, 823, 511];
         const paths = ["attachments/a.pdf", "attachments/b.pdf", "documents/c.pdf"];
@@ -67,6 +68,23 @@ it.skipIf(process.platform !== "linux")("survives death during publication, roll
         try {
             await expect(restricted.$executeRaw`UPDATE User SET storage_used_bytes=1 WHERE id=6`).rejects.toThrow(/1142|1143/);
         } finally { await restricted.$disconnect(); }
+        const probe = async (storagePath: string, blocked: boolean) => {
+            const unrelated = await db.userFile.create({ data: {
+                userId: 7, storagePath, fileSize: 12, originalFileName: "local", fileExtension: "pdf",
+            } });
+            const result = run("scripts/diagnostics/file-repair-plan.mjs", "--output=manifest", "--storage-root=" + root);
+            const evidence = JSON.parse(result.stdout);
+            expect(evidence.globalBlockingReasons).toEqual(blocked ? ["CROSS_ACCOUNT_REFERENCE"] : []);
+            expect(evidence.blockedAccounts).toBeGreaterThan(0);
+            const file = join(root, "probe.json");
+            await writeFile(file, result.stdout, { mode: 0o600 });
+            const verify = run(script, "--mode=verify", "--policy=FILE_INTEGRITY_V1", "--user-id=6",
+                "--manifest=" + file, "--expected-plan-digest=" + evidence.planDigest);
+            expect(verify.status, verify.stderr).toBe(blocked ? 2 : 0);
+            await db.userFile.delete({ where: { id: unrelated.id } });
+        };
+        await probe("reports/orphan", false);
+        await probe("storage/" + paths[0], true);
         const plan = run("scripts/diagnostics/file-repair-plan.mjs", "--output=manifest",
             "--storage-root=" + root);
         expect(plan.status, plan.stderr).toBe(1);
@@ -77,6 +95,8 @@ it.skipIf(process.platform !== "linux")("survives death during publication, roll
         const verify = run(script, "--mode=verify", ...base);
         expect(verify.status, verify.stderr).toBe(0);
         expect(JSON.parse(verify.stdout)).toMatchObject({ corrections: 78, copies: 2 });
+        expect(run(script, "--mode=verify", ...base.map(a => a === "--user-id=6" ? "--user-id=8" : a)).stderr)
+            .toContain("NOT_ELIGIBLE");
         const original = JSON.parse(plan.stdout);
         const filtered = run("scripts/diagnostics/file-repair-plan.mjs", "--user-id=6", "--output=manifest",
             "--storage-root=" + root);
@@ -95,6 +115,10 @@ it.skipIf(process.platform !== "linux")("survives death during publication, roll
         const args = [...base, "--expected-binding=" + JSON.parse(verify.stdout).binding,
             "--confirm-user-id=6", "--backup-reference=test", "--confirm-restored-backup", "--confirm-maintenance-window"];
         const apply = [script, "--mode=apply", ...args];
+        expect(run(...apply.map(a => a.replace(/user-id=6$/, "user-id=8"))).stderr).toContain("NOT_ELIGIBLE");
+        await db.user.update({ where: { id: 7 }, data: { status: "deleted" } });
+        expect(run(...apply).stderr).toContain("STALE_PLAN");
+        await db.user.update({ where: { id: 7 }, data: { status: "active" } });
         env.STORAGE_REPAIR_APP_UID = String(uid + 1);
         expect(run(...apply).stderr).toContain("RUNTIME_UID_MISMATCH");
         env.STORAGE_REPAIR_APP_UID = String(uid);
@@ -279,6 +303,7 @@ it.skipIf(process.platform !== "linux")("survives death during publication, roll
         expect(run(...status).stdout).toContain("PRESENT");
         expect(await db.user.findMany({ orderBy: { id: "asc" } })).toEqual(unchanged);
         expect(await db.userFile.count()).toBe(79);
+        expect(await db.user.findUnique({ where: { id: 8 } })).toEqual(inactive);
         expect(await db.projectReport.findUnique({ where: { id: report.id } })).toEqual(report);
         expect(run(...apply).stderr).toContain("USE_RESUME");
         expect(await db.auditLog.count({ where: { requestId: id } })).toBe(1);
@@ -303,7 +328,7 @@ it.skipIf(process.platform !== "linux")("survives death during publication, roll
         // A later simple account needs a fresh review. Die just after commit,
         // before DB_COMMITTED is persisted, then recover through another process.
         await writeFile(join(root, "documents/simple"), "abc");
-        await db.userFile.create({ data: { userId: 7, storagePath: "documents/simple",
+        const simpleRow = await db.userFile.create({ data: { userId: 7, storagePath: "documents/simple",
             originalFileName: "synthetic", fileExtension: "pdf" } });
         const next = run("scripts/diagnostics/file-repair-plan.mjs", "--output=manifest",
             "--storage-root=" + root);
@@ -335,14 +360,59 @@ it.skipIf(process.platform !== "linux")("survives death during publication, roll
         expect(run(...recover).stdout).toContain("ALREADY_APPLIED");
         expect(await db.auditLog.count({ where: { requestId: secondId } })).toBe(1);
 
+        const preserved = await readFile(join(root, ".a2", second));
+        const drift = (command: string[]) => {
+            const result = run(...command);
+            expect(result.status, result.stderr + result.stdout).toBe(4);
+            expect(result.stdout).toContain("COMMITTED_UNVERIFIED");
+        };
+        expect(run(...resume).stdout).toContain("ALREADY_APPLIED");
+        const where = { id: simpleRow.id };
+        await db.userFile.update({ where, data: { fileSize: 0 } });
+        drift(recover);
+        expect((await db.userFile.findUniqueOrThrow({ where })).fileSize).toBe(BigInt(0));
+        await db.userFile.update({ where, data: { fileSize: 3 } });
+        const simplePath = join(root, "documents/simple");
+        await rename(simplePath, simplePath + ".saved");
+        drift(recover);
+        await writeFile(simplePath, "xyz");
+        drift(recover);
+        expect(await readFile(simplePath, "utf8")).toBe("xyz");
+        expect(await readFile(join(root, ".a2", second))).toEqual(preserved);
+        expect(await db.auditLog.count({ where: { requestId: secondId } })).toBe(1);
+        const marker = await db.auditLog.findFirstOrThrow({ where: { requestId: id } });
+        await db.auditLog.update({ where: { id: marker.id }, data: { action: "different" } });
+        expect(run(...resume).stderr).toContain("MARKER_CONFLICT");
+        await db.auditLog.update({ where: { id: marker.id }, data: { requestId: null } });
+        expect(run(...resume).stderr).toContain("MARKER_MISSING");
+        await db.auditLog.update({ where: { id: marker.id }, data: { requestId: id, action: marker.action } });
         const attachment = await db.attachmentFile.findUniqueOrThrow({ where: { id: 1 } });
         const destination = join(root, attachment.filePath.slice(8));
+        const attachmentId = { id: attachment.id };
+        await db.attachmentFile.update({ where: attachmentId, data: { userFileId: 16 } });
+        drift(resume);
+        await db.attachmentFile.update({ where: attachmentId, data: { userFileId: 17, filePath: paths[0] } });
+        drift(resume);
+        await db.attachmentFile.update({ where: attachmentId, data: { filePath: attachment.filePath } });
+        const extra = await db.userFile.create({ data: { userId: 6, storagePath: attachment.filePath.slice(8),
+            originalFileName: "extra", fileExtension: "pdf", fileSize: attachment.fileSize } });
+        drift(resume);
+        await db.userFile.update({ where: { id: extra.id }, data: { storagePath: "documents/new", fileSize: 3 } });
+        await writeFile(join(root, "documents/new"), "new");
+        expect(run(...resume).stdout).toContain("ALREADY_APPLIED");
         await chmod(destination, 0o000);
         const denied = run(...resume);
         expect(denied.status).toBe(4);
         expect(denied.stdout).toContain("COMMITTED_UNVERIFIED");
         expect(await db.auditLog.count({ where: { requestId: id } })).toBe(1);
         await chmod(destination, 0o600);
+        await writeFile(destination, Buffer.alloc(attachment.fileSize, 7));
+        drift(resume);
+        await rename(destination, destination + ".saved");
+        drift(resume);
+        await rename(destination + ".saved", destination);
+        expect(await db.auditLog.count({ where: { requestId: id } })).toBe(1);
+        expect(await readdir(join(root, "attachments"))).toHaveLength(4);
 
         // A separate shared pair loses runtime read permission after commit.
         await db.project.create({ data: { id: 16, userId: 7, name: "access" } });

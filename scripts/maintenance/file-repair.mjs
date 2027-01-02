@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { check, Stop, uuid, directories, exclusive, privateJson, operations, save, publish,
-    runtimeUid, journalVersion, settleJournal, verifyCopy } from "./files.mjs";
+    runtimeUid, journalVersion, settleJournal } from "./files.mjs";
 import { credentials, transaction, inspectMarker } from "./database.mjs";
-import { review, postcheck, validateManifest } from "./review.mjs";
+import { review, postcheck, recheckVerified, validateManifest } from "./review.mjs";
 
 const usage = `maintenance:file-repair --policy=FILE_INTEGRITY_V1 --user-id=ID
   --mode=verify|apply --manifest=/private/full.json --expected-plan-digest=SHA256
@@ -85,7 +85,7 @@ async function run(options, root, { reader, writer }) {
     if (op.phase === "VERIFIED") {
         check(await inspectMarker(reader, op) === "PRESENT", "MARKER_MISSING");
         try {
-            for (const copy of op.copies) await verifyCopy(root, copy, appUid, true);
+            await recheckVerified(reader, root, op);
         } catch {
             return { operationId: op.id, failure: "COMMITTED_UNVERIFIED" };
         }

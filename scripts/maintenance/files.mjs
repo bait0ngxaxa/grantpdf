@@ -96,7 +96,7 @@ async function checkPair(path, tmp, inode) {
     }
 }
 
-export const journalVersion = 3;
+export const journalVersion = 4;
 const phases = new Set(["PREPARED", "COPYING", "FILES_PUBLISHED", "DB_COMMITTING",
     "DB_COMMITTED", "VERIFIED", "NEEDS_REVIEW"]);
 
@@ -109,6 +109,7 @@ async function readOperation(path, id) {
             Array.isArray(data.sources) && Array.isArray(data.corrections) &&
             (data.phase !== "VERIFIED" || (data.committed && data.completed)), "INVALID_JOURNAL");
         check(data.version === journalVersion, "UNSUPPORTED_JOURNAL_VERSION");
+        check(/^[a-f0-9]{64}$/.test(data.operationPost), "INVALID_JOURNAL");
         check(data.appUid === process.getuid(), "RUNTIME_UID_MISMATCH");
         return { data, paired, inode };
     } catch (error) {
@@ -242,9 +243,11 @@ export async function publish(root, op, copy) {
         if (temp) check(temp.isFile() && identity(temp) === copy.identity);
     } else {
         check(!copy.published, "DESTINATION_LOST");
-        if (temp) check(temp.isFile() && identity(temp) === copy.identity && temp.nlink === 1n,
+        if (temp) check(temp.isFile() && identity(temp) === copy.identity && temp.nlink === 1n &&
+            temp.size <= BigInt(source.size),
             "STAGE_CONFLICT");
         else check(!copy.identity, "STAGE_LOST");
+        // Rewriting from offset zero may allocate new blocks even for a full-size stage.
         const remaining = op.copies.filter(c => !c.published).reduce((sum, c) => sum + BigInt(c.size), 0n);
         check(await directories(root) === op.root, "WRONG_TARGET");
         await capacity(journal(root), remaining);
@@ -252,7 +255,7 @@ export async function publish(root, op, copy) {
         try {
             const stat = await file.stat({ bigint: true });
             privateCopy(stat, op.appUid);
-            check(stat.nlink === 1n && (!temp || identity(stat) === copy.identity));
+            check(stat.nlink === 1n && stat.size <= BigInt(source.size) && (!temp || identity(stat) === copy.identity));
             copy.identity = identity(stat);
             await sync(journal(root));
             await save(root, op, "COPYING");

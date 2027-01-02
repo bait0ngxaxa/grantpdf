@@ -55,7 +55,7 @@ function reference(r, groups, denied) {
 
 function accountPlan(a, records, groups) {
     const reasons = new Set();
-    if (a.accountStatus !== "active") reasons.add("ACCOUNT_NOT_ACTIVE");
+    if (records.length && a.accountStatus !== "active") reasons.add("ACCOUNT_NOT_ACTIVE");
     let additional = 0n;
     for (const r of records) {
         if (r.state === State.ACTIVE && r.kind === "PRIMARY") {
@@ -91,8 +91,9 @@ function accountPlan(a, records, groups) {
 export function buildPlan(evidence, { userId = null, output = "summary" } = {}) {
     const { coverage, records, accounts, groups } = integrityReferences(evidence);
     const failures = evidenceFailures(evidence, coverage, records, userId);
+    if (coverage.capacityExceeded) failures.add("INCOMPLETE_EVIDENCE");
     const header = {
-        schemaVersion: 2, plannerVersion: "2.0.0", policy: "FILE_INTEGRITY_V1",
+        schemaVersion: 3, plannerVersion: "3.0.0", policy: "FILE_INTEGRITY_V1",
         readOnly: true, mutationsPerformed: false, automaticRepairAllowed: false, businessApprovalRequired: true,
         coverage: { ...coverage, incomplete: sorted(coverage.incomplete) },
         globalAccounts: accounts.length, globalReferences: records.length,
@@ -101,7 +102,7 @@ export function buildPlan(evidence, { userId = null, output = "summary" } = {}) 
     if (failures.size) return { ...header, generatedAt: new Date().toISOString(), affectedAccounts: null,
         metadataCorrections: null, independentCopies: null, additionalCopyBytes: null, blockedAccounts: null,
         complete: false, status: "INCOMPLETE", exitCode: 2,
-        blockingReasons: sorted(failures), planDigest: null };
+        globalBlockingReasons: sorted(failures), blockingReasons: sorted(failures), planDigest: null };
 
     const selected = (r) => userId === null || r.userId === userId;
     const scoped = records.filter(selected);
@@ -111,14 +112,23 @@ export function buildPlan(evidence, { userId = null, output = "summary" } = {}) 
         .map((a) => accountPlan(a, byUser.get(a.userId) ?? [], grouped));
     const globalUnattributed = records.filter((r) => !evidence.users.has(r.userId));
     const unattributed = globalUnattributed.filter(selected);
-    const reasons = sorted([...plans.flatMap((a) => a.blockingReasons), ...unattributed.map((r) => r.classification)]);
+    // Isolation requires the entire inventory, even in an investigative filtered report.
+    const global = new Set();
+    if (globalUnattributed.length) global.add("UNATTRIBUTED_REFERENCE");
+    if (groups.some(g => g.distinctUploaderCount > 1)) global.add("CROSS_ACCOUNT_REFERENCE");
+    for (const r of records) {
+        if (!r.parentExists || !r.ownerExists || (r.projectId !== null && !evidence.users.has(r.projectOwnerId)))
+            global.add("AMBIGUOUS_OWNERSHIP");
+        if (r.links > 1 || (!r.error && (!r.identity || r.links !== 1))) global.add("AMBIGUOUS_IDENTITY");
+    }
+    const reasons = sorted([...global, ...plans.flatMap((a) => a.blockingReasons), ...unattributed.map((r) => r.classification)]);
     const proposals = plans.filter((a) => a.status === review).length;
-    const status = reasons.length ? "BLOCKED" : proposals ? review : "NO_CHANGE";
+    const status = global.size ? "BLOCKED" : proposals ? review : reasons.length ? "BLOCKED" : "NO_CHANGE";
     // Use the same observation-time classification as PR6, only after all global checks pass.
     const recentUnreferencedCount = evidence.unreferenced.filter((file) => file.recent).length;
     const orphanCandidates = evidence.unreferenced.length - recentUnreferencedCount;
     const summary = {
-        ...header, complete: true, status, blockingReasons: reasons,
+        ...header, complete: true, status, globalBlockingReasons: sorted(global), blockingReasons: reasons,
         orphanCandidates, recentUnreferencedCount,
         globalUnattributedCount: globalUnattributed.length,
         globalUnattributedReasons: sorted(globalUnattributed.map((r) => r.classification)),

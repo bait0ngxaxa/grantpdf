@@ -27,7 +27,7 @@ describe.skipIf(process.platform !== "linux")("Linux publication", () => {
         const expected = { sha: digest("original"), size: "8" };
         copy = { token, source: path, path: "attachments/repair_" + token, ...expected };
         dest = join(root, copy.path);
-        op = { id: randomUUID(), version: journalVersion, policy: "FILE_INTEGRITY_V1",
+        op = { id: randomUUID(), version: journalVersion, operationPost: digest("fixture"), policy: "FILE_INTEGRITY_V1",
             corrections: [], appUid: process.getuid(), root: await directories(root), copies: [copy], sources: [{ ...expected, path,
             identity: stat.identity, ctime: String(stat.ctimeNs), mtime: String(stat.mtimeNs) }] };
         await save(root, op, "PREPARED", true);
@@ -138,6 +138,42 @@ describe.skipIf(process.platform !== "linux")("Linux publication", () => {
             if (kind === "collision") expect(await readFile(dest, "utf8")).toBe("other");
             if (kind === "partial") expect(await readdir(join(root, ".a2"))).toContain(copy.token + ".stage");
         });
+
+    it.each(["partial", "complete", "sparse"])("reserves the entire payload for a %s stage", async kind => {
+        const path = join(root, ".a2", copy.token + ".stage");
+        const stage = await open(path, "wx", 0o600);
+        if (kind === "sparse") await stage.truncate(8);
+        else await stage.writeFile(kind === "partial" ? "orig" : "original");
+        const stat = await stage.stat({ bigint: true });
+        await stage.close();
+        copy.identity = stat.dev + "-" + stat.ino;
+        await save(root, op, "COPYING");
+        const before = await readFile(path);
+        vi.stubEnv("STORAGE_MIN_FREE_BYTES", "10");
+        const space = vi.spyOn(disk, "statfs").mockResolvedValue({ bavail: 17n, bsize: 1n });
+        await expect(publish(root, op, copy)).rejects.toThrow("INSUFFICIENT_SPACE");
+        expect(await readFile(path)).toEqual(before);
+        const [saved] = await operations(root);
+        expect(saved.phase).toBe("COPYING");
+        space.mockResolvedValue({ bavail: 18n, bsize: 1n });
+        await publish(root, saved, saved.copies[0]);
+        expect(await readFile(dest, "utf8")).toBe("original");
+    });
+
+    it.each(["replaced", "linked", "oversized"])("preserves an unsafe %s stage", async fault => {
+        const path = join(root, ".a2", copy.token + ".stage");
+        await writeFile(path, fault === "oversized" ? "oversized" : "orig", { mode: 0o600 });
+        const s = await disk.stat(path, { bigint: true });
+        copy.identity = s.dev + "-" + s.ino;
+        if (fault === "linked") await link(path, path + ".other");
+        if (fault === "replaced") {
+            await disk.rename(path, path + ".other");
+            await writeFile(path, "new", { mode: 0o600 });
+        }
+        const before = await readFile(path);
+        await expect(publish(root, op, copy)).rejects.toThrow("STAGE_CONFLICT");
+        expect(await readFile(path)).toEqual(before);
+    });
 
     it("resumes a partial owned stage and never republishes", async () => {
         const stage = await open(join(root, ".a2", copy.token + ".stage"), constants.O_CREAT | constants.O_EXCL |

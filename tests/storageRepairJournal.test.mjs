@@ -54,7 +54,7 @@ const child = `
 
 function operation() {
     return { id: randomUUID(), appUid: process.getuid(), policy: "FILE_INTEGRITY_V1",
-        version: journalVersion, binding: randomUUID(), copies: [], corrections: [], sources: [] };
+        version: journalVersion, operationPost: hash("fixture"), binding: randomUUID(), copies: [], corrections: [], sources: [] };
 }
 
 describe.skipIf(process.platform !== "linux")("PR8 durable private journal", () => {
@@ -122,7 +122,7 @@ describe.skipIf(process.platform !== "linux")("PR8 durable private journal", () 
         expect(await fs.readFile(oldPath, "utf8")).toBe(oldBytes);
     });
 
-    it.each(["link", "third", "seal", "owner", "uid", "mode", "version", "id", "phase"])(
+    it.each(["link", "third", "seal", "owner", "uid", "mode", "version", "missingPost", "id", "phase"])(
         "does not accept or clean a conflicting %s", async fault => {
             expect(run("linked").signal).toBe("SIGKILL");
             const record = JSON.parse(await fs.readFile(path, "utf8"));
@@ -131,6 +131,7 @@ describe.skipIf(process.platform !== "linux")("PR8 durable private journal", () 
             if (fault === "owner") vi.spyOn(process, "getuid").mockReturnValue(op.appUid + 1);
             if (fault === "uid") record.data.appUid++;
             if (fault === "mode") await fs.chmod(path, 0o644);
+            if (fault === "missingPost") delete record.data.operationPost;
             if (fault === "version") record.data.version--;
             if (fault === "id") record.data.id = randomUUID();
             if (fault === "phase") record.data.phase = "COPYING";

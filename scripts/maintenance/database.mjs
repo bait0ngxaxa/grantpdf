@@ -105,10 +105,41 @@ export function validateRelations(state, id) {
     }
 }
 
+// Bind only repaired rows, source primaries, existing parents and their relationships.
+// snapshot() supplies stable primary-key ordering and omits download timestamps.
+export function operationPost(state, { userId, corrections, copies }) {
+    const primaryIds = new Set(corrections.map(c => c.id));
+    const attachmentIds = new Set();
+    for (const copy of copies) {
+        primaryIds.add(copy.sourceId);
+        primaryIds.add(copy.parent);
+        attachmentIds.add(copy.id);
+    }
+    const files = state.files.filter(f => primaryIds.has(f.id));
+    const attachments = state.attachments.filter(a => attachmentIds.has(a.id));
+    check(primaryIds.size && files.length === primaryIds.size && attachments.length === copies.length);
+    const projectIds = new Set(files.map(f => f.projectId));
+    const projects = state.projects.filter(p => projectIds.has(p.id));
+    const reports = state.reports.filter(r => primaryIds.has(r.fileId));
+    validateRelations({ ...state, files, attachments, projects }, userId);
+    // A new reference, even under a historical spelling or deleted row, breaks exclusivity.
+    const paths = new Set([...corrections.map(c => relative(c.original)), ...copies.flatMap(c => [c.source, c.path])]);
+    const seen = new Set();
+    for (const row of [...state.files, ...state.attachments]) {
+        const { path } = normalize(row.storagePath ?? row.filePath);
+        check(path);
+        if (!paths.has(path)) continue;
+        check(!seen.has(path));
+        seen.add(path);
+    }
+    check(seen.size === paths.size);
+    return hash([files, attachments, reports, projects.map(p => [p.id, p.userId])]);
+}
+
 const marker = op => ({ action: "FILE_INTEGRITY_V1", requestId: op.id, targetType: "User",
     targetId: String(op.userId), outcome: "success",
     details: { policy: op.policy, digest: op.digest, binding: op.binding,
-        changes: hash([op.corrections, op.copies, op.post]) } });
+        changes: hash([op.database, op.root, op.appUid, op.corrections, op.copies, op.sources, op.post, op.operationPost]) } });
 
 async function committed(read, op, lock) {
     const rows = await read(sql`SELECT action,request_id AS requestId,target_type AS targetType,

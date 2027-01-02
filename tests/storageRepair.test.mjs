@@ -46,11 +46,12 @@ it("never substitutes application or diagnostic credentials", () => {
 });
 
 it("compares the entire submitted document, even for self-consistent altered digests", () => {
-    const plan = { schemaVersion: 2, plannerVersion: "2.0.0", policy: "FILE_INTEGRITY_V1", complete: true, requestedUserId: null, generatedAt: new Date().toISOString(),
+    const plan = { schemaVersion: 3, plannerVersion: "3.0.0", globalUnattributedCount: 0, globalBlockingReasons: [],
+        policy: "FILE_INTEGRITY_V1", complete: true, requestedUserId: null, generatedAt: new Date().toISOString(),
         references: [{ id: 1, action: "NO_CHANGE" }] };
     plan.planDigest = planDigest(plan);
     validate(plan, plan.planDigest, plan);
-    for (const patch of [{ policy: "A2_INDEPENDENT_COPIES" }, { plannerVersion: "1.0.0" },
+    for (const patch of [{ schemaVersion: 2, plannerVersion: "2.0.0" }, { policy: "A2_INDEPENDENT_COPIES" }, { plannerVersion: "1.0.0" },
         { plannerVersion: "1.1.0" }, { policyStatus: "OBSOLETE_DO_NOT_EXECUTE" },
         { policyStatus: "HYPOTHETICAL" }, { schemaVersion: 42 }, { plannerVersion: "other" }, { complete: false },
         { references: [...plan.references, ...plan.references] }, { references: [{ action: "DELETE" }] },

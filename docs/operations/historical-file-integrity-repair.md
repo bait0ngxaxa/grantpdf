@@ -2,7 +2,7 @@
 
 ## ขอบเขตและการอนุมัติ
 
-PR7 และคำสั่ง diagnostics:storage-repair-plan เก็บไว้ดูประวัติเท่านั้น PR8A ยกเลิกโควตารายบัญชีแล้ว PR8B ใช้ FILE_INTEGRITY_V1, schemaVersion 2, plannerVersion 2.0.0 และ journal v3 แทนขั้นตอนของ PR #25 ห้ามแปลงหรือใช้ manifest, digest, binding หรือ journal เก่าซ้ำ เพราะหลักฐานและขอบเขตการเขียนเปลี่ยนไป
+PR7 และคำสั่ง diagnostics:storage-repair-plan เก็บไว้ดูประวัติเท่านั้น PR8A ยกเลิกโควตารายบัญชีแล้ว PR8B ใช้ FILE_INTEGRITY_V1, schemaVersion 3, plannerVersion 3.0.0 และ journal v4 แทนขั้นตอนของ PR #25 ห้ามแปลงหรือใช้ manifest, digest, binding หรือ journal เก่าซ้ำ เพราะหลักฐานและขอบเขตการเขียนเปลี่ยนไป
 
 - CORRECT_PRIMARY_METADATA แก้เฉพาะขนาดศูนย์ของไฟล์หลักที่ยังใช้งาน ตรวจไฟล์ปกติ ขนาดจริงบวก SHA-256 และความสัมพันธ์ครบ
 - CREATE_INDEPENDENT_COPY แยกไฟล์แนบที่ใช้พาธร่วมกับไฟล์หลักแบบหนึ่งต่อหนึ่งในบัญชีและโครงการเดียวกัน เก็บต้นฉบับและ parent เดิมเสมอ แม้ parent คนละรายการกับต้นทาง
@@ -20,7 +20,19 @@ npm run --silent diagnostics:file-repair-plan -- --storage-root="$ROOT" --output
 npm run --silent diagnostics:file-repair-plan -- --storage-root="$ROOT" --output=manifest > "$PRIVATE_MANIFEST"
 ```
 
-ROOT คือ storage ที่มี documents, attachments และ reports ส่วน PRIVATE_MANIFEST คือชื่อไฟล์ใหม่ ใช้ --user-id=ID เพื่อสำรวจเท่านั้น ห้ามใช้ผลกรองอนุมัติ ตรวจ exit code ทุกครั้ง 0 หมายถึงไม่มีข้อสังเกตหรือแสดงวิธีใช้ 1 มีข้อเสนอ ข้อขัดข้อง หรือ orphan ให้ตรวจ 2 หลักฐานไม่ครบหรือคำสั่งผิดพลาด ให้หยุด ตรวจ complete, coverage, globalAccounts, globalReferences, blockedAccounts, blockingReasons, affectedAccounts, metadataCorrections, independentCopies, additionalCopyBytes และ orphanCandidates ต้องได้ REVIEWABLE_FILE_INTEGRITY_PROPOSAL ทั้งระบบโดยไม่มีบัญชีติดขัด เก็บ planDigest จากการตรวจอิสระ ห้ามดึงค่าอนุมัติอัตโนมัติจากไฟล์ที่กำลังส่งเข้าเครื่องมือ
+ROOT คือ storage ที่มี documents, attachments และ reports ส่วน PRIVATE_MANIFEST คือชื่อไฟล์ใหม่ ใช้ --user-id=ID เพื่อสำรวจเท่านั้น ห้ามใช้ผลกรองอนุมัติ ตรวจ exit code ทุกครั้ง 0 หมายถึงไม่มีข้อสังเกตหรือแสดงวิธีใช้ 1 มีข้อเสนอ ข้อขัดข้อง หรือ orphan ให้ตรวจ 2 หลักฐานไม่ครบหรือคำสั่งผิดพลาด ให้หยุด ตรวจ complete, coverage, globalAccounts, globalReferences, blockedAccounts, blockingReasons, affectedAccounts, metadataCorrections, independentCopies, additionalCopyBytes และ orphanCandidates ตรวจ globalBlockingReasons ตามตารางด้านล่าง เก็บ planDigest จากการตรวจอิสระ ห้ามดึงค่าอนุมัติอัตโนมัติจากไฟล์ที่กำลังส่งเข้าเครื่องมือ
+
+### แยกข้อขัดข้องทั้งระบบออกจากข้อขัดข้องรายบัญชี
+
+| ผลตรวจ | การตัดสินใจ |
+|---|---|
+| INCOMPLETE (2) | ข้อมูลขาด ถูกตัด ตรวจซ้ำไม่ได้ หรือพบหลักฐานเปลี่ยนระหว่างอ่าน หยุดทุกบัญชี ไม่มี digest สำหรับอนุมัติ |
+| BLOCKED (1) และ globalBlockingReasons มีรายการ | หยุดทุกบัญชี รวมถึงกรณีระบุเจ้าของไม่ได้ พาธร่วมข้ามบัญชี หรือยืนยันตัวตนไฟล์ไม่ได้ แม้จะเห็นข้อเสนอรายบัญชี |
+| REVIEWABLE_FILE_INTEGRITY_PROPOSAL (1) และ globalBlockingReasons ว่าง | ตรวจและอนุมัติได้เฉพาะบัญชี active ที่ได้สถานะนี้และมีงานที่รองรับ แม้ blockedAccounts มากกว่าศูนย์ |
+| BLOCKED (1) และ globalBlockingReasons ว่าง | พบปัญหาเฉพาะบัญชี เช่น ขนาดผิดหรือรอลบ แต่ไม่มีบัญชีที่เสนอซ่อมได้ ตรวจเองตาม blockingReasons |
+| NO_CHANGE | ไม่มีงานให้อนุมัติ บัญชี inactive ที่ไม่มีรายการไฟล์ยังนับอยู่ในแผนและเลือกซ่อมไม่ได้ ถ้ามี orphan จะได้รหัส 1 |
+
+ทุกครั้งที่อนุมัติยังต้องเทียบทั้งระบบ รวมบัญชีที่ติดขัดและไม่มีงาน หากหลักฐานเปลี่ยนให้สร้างแผนและขออนุมัติใหม่ ห้ามตัดบัญชีออกจาก manifest รุ่นก่อนหน้าที่ใช้ schema 2 หรือ journal v3 ใช้กับรุ่นนี้ไม่ได้ ให้หยุดตรวจงานเก่ากับผู้ดูแลและรักษาหลักฐานเดิมไว้
 
 ## เงื่อนไขก่อนใช้ maintenance
 
@@ -32,6 +44,12 @@ ROOT คือ storage ที่มี documents, attachments และ reports 
 - ใช้ MySQL 8 ตั้งแต่ 8.0.22 ขึ้นไป บน primary ที่ใช้ InnoDB และ innodb_flush_log_at_trx_commit=1 ตรวจ SHOW GRANTS ของ STORAGE_REPAIR_DATABASE_URL ซึ่งต้องเป็นบัญชีเฉพาะที่ไม่ใช่ root บน host และฐานเดียวกับ reader ให้ SELECT รายตารางทั้งเจ็ดข้างต้น เพิ่มเฉพาะ UPDATE(file_size, updated_at) บน UserFile, UPDATE(filePath, updated_at) บน AttachmentFile และ INSERT บน audit_logs ห้าม UPDATE User หรือให้สิทธิ์อื่น
 - ใน Repeatable Read ล็อกตามลำดับ User, Project, ProjectCoOwner, UserFile, AttachmentFile, ProjectReport ใช้ [FOR SHARE](https://dev.mysql.com/doc/refman/8.0/en/innodb-locking-reads.html) กับตารางอ่านเท่านั้น และ FOR UPDATE กับทั้งสองตารางไฟล์เพื่อกันการแก้ไขและรอ transaction ก่อนหน้า ตรวจ marker ด้วย locking read หลังได้ล็อกแล้ว การสแกนเต็มอาจบล็อกงานอื่น
 - STORAGE_MIN_FREE_BYTES เป็นเลขจำนวนเต็มบวกฐานสิบไม่มีศูนย์นำหน้า ไม่เกิน safe integer ค่าเริ่มต้น 1073741824 ตรวจ statfs พื้นที่ staging ก่อนสร้างแต่ละไฟล์ เผื่อสำเนาที่ยังไม่เผยแพร่ ต้องเหลือพื้นที่สำหรับ journal และ audit แม้แก้เฉพาะ metadata
+
+### พื้นที่สำหรับกู้คืนสำเนา
+
+ใช้ทางเลือก B ตรวจพื้นที่เต็มขนาดของทุกสำเนาที่ยังไม่เผยแพร่ รวมไฟล์ staging ที่เขียนบางส่วนหรือเขียนครบแล้ว การเขียนซ้ำจากต้นไฟล์อาจจัดสรรบล็อกใหม่ เช่น sparse file หรือระบบ copy-on-write จึงไม่หักขนาดที่เห็นจากพื้นที่ที่ต้องเตรียม สำเนาที่เผยแพร่และยืนยันแล้วจะไม่ถูกนับซ้ำ
+
+หากพบ INSUFFICIENT_SPACE ให้คง journal และ staging ทุกไฟล์ ตรวจพื้นที่ว่างบน mount ของ .a2 เพิ่มความจุหรือคืนพื้นที่จากข้อมูลอื่นที่ยืนยันว่าจัดการได้อย่างปลอดภัย รักษา STORAGE_MIN_FREE_BYTES เดิม แล้วใช้ status และ resume กับ operation เดิม ห้ามลบ staging หรือลดพื้นที่สำรอง หาก inode สิทธิ์ จำนวนลิงก์ หรือขนาดผิดเงื่อนไข ให้หยุดตรวจเอง
 
 ## ตรวจและทำทีละบัญชี
 
@@ -61,6 +79,10 @@ verify อ่านซ้ำและผูก digest กับฐานข้�
 | DB_COMMITTING หรือ COMMIT_INDETERMINATE | ห้ามสรุปจาก NOT_OBSERVED ให้ resume เปิด connection ใหม่ รอล็อกที่ขัดกัน แล้วตรวจ marker และแถวจริง |
 | DB_COMMITTED หรือ COMMITTED_UNVERIFIED | ตรวจสิทธิ์อ่านและแถวหลังทำ หาก marker ตรงให้ตรวจผลซ้ำ ห้ามเขียนซ้ำ |
 | NEEDS_REVIEW, timeout, หลักฐานขัดกัน หรือ fsync ล้มเหลว | คง maintenance และหลักฐานทั้งหมด ตรวจโดยผู้ดูแลก่อนตัดสินใจ |
-| VERIFIED | สิ้นสุดงาน เก็บ journal และสำรองผล |
+| VERIFIED | บันทึกว่าเคยตรวจผ่าน ใช้ resume เพื่อตรวจผลปัจจุบันเท่านั้น ไม่มีการเขียนธุรกิจซ้ำ |
+
+เมื่อ resume งาน VERIFIED ระบบตรวจ marker ให้ตรงกับงานและฐานข้อมูล ตรวจแถวที่แก้ ต้นทาง parent เดิม โครงการ รายงาน และการอ้างพาธซ้ำทั้งก่อนและหลังตรวจไฟล์ ตรวจขนาด inode จำนวนลิงก์ และ SHA-256 ของต้นฉบับและสำเนาอีกครั้ง การซ่อมบัญชีอื่นหรืออัปโหลดไฟล์ที่ไม่เกี่ยวข้องภายหลังไม่ทำให้ผลเดิมผิดโดยลำพัง
+
+ALREADY_APPLIED ยืนยันผลที่ตรวจได้ในขณะนั้น หากยืนยัน commit ได้แต่สภาพปัจจุบันผิดไป จะคืน COMMITTED_UNVERIFIED (4) และคง journal เดิมเป็น VERIFIED ให้ตรวจประวัติการเปลี่ยนแปลงภายหลัง ห้ามใช้ผลนี้สรุปว่า rollback หรือสั่งซ่อมซ้ำ หาก marker หายหรือขัดกันให้หยุด (2) และตรวจหลักฐานเอง
 
 ฐานข้อมูลกับดิสก์ rollback พร้อมกันไม่ได้ ห้ามลบไฟล์ที่เผยแพร่แม้ client ขาดการตอบรับ หากพิสูจน์สถานะไม่ได้ให้หยุดและวางแผนกู้คืนจากชุดสำรองที่ตรงกันภายใต้การอนุมัติใหม่
